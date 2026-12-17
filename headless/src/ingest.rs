@@ -9,7 +9,7 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    store::{Database, Message, Store},
+    store::{Database, Message, Origin, Store},
     whatsapp::valid_chat,
 };
 
@@ -20,6 +20,35 @@ fn content(raw: &wa::Message) -> Option<(&'static str, Option<String>)> {
     }
     if let Some(text) = base.text_content() {
         return Some(("text", Some(text.to_owned())));
+    }
+    // Check each envelope before accepting a persistent attachment. Flattening
+    // first can hide a disappearing message inside a device-sent copy.
+    let mut envelope = raw;
+    loop {
+        if envelope.is_ephemeral()
+            || envelope.is_view_once()
+            || envelope.get_ephemeral_expiration().is_some()
+        {
+            return None;
+        }
+        if std::ptr::eq(envelope, base) {
+            break;
+        }
+        envelope = envelope
+            .device_sent_message
+            .as_option()
+            .and_then(|m| m.message.as_option())
+            .or_else(|| {
+                [
+                    &envelope.document_with_caption_message,
+                    &envelope.group_mentioned_message,
+                    &envelope.associated_child_message,
+                    &envelope.spoiler_message,
+                    &envelope.edited_message,
+                ]
+                .into_iter()
+                .find_map(|wrapper| wrapper.as_option()?.message.as_option())
+            })?;
     }
     let kind = if base.image_message.is_set() {
         "image"
@@ -60,6 +89,11 @@ pub(crate) fn incoming(db: &Database, item: &InboundMessage) -> Result<()> {
         if let Some(alt) = alt {
             db.alias(&chat, &alt.to_user_jid().to_non_ad_string())?
         }
+    } else if let Some(alt) = &source.sender_alt {
+        db.alias(
+            &source.sender.to_user_jid().to_non_ad_string(),
+            &alt.to_user_jid().to_non_ad_string(),
+        )?;
     }
     let base = item.message.get_base_message();
     if let Some(protocol) = base.protocol_message.as_option() {
@@ -96,7 +130,7 @@ pub(crate) fn incoming(db: &Database, item: &InboundMessage) -> Result<()> {
     let Some((kind, text)) = content(&item.message) else {
         return Ok(());
     };
-    db.record(
+    db.record_media(
         Message {
             chat,
             id: info.id.to_string(),
@@ -106,7 +140,12 @@ pub(crate) fn incoming(db: &Database, item: &InboundMessage) -> Result<()> {
             kind: kind.into(),
             text,
         },
-        true,
+        if info.unavailable_request_id.is_some() {
+            Origin::Recovery
+        } else {
+            Origin::Live
+        },
+        crate::media::ImageRef::capture(base, kind),
     )
 }
 
@@ -146,26 +185,40 @@ pub(crate) fn history_chat(db: &Database, mut chat: wa::Conversation) -> Result<
         {
             continue;
         }
-        let (Some(key), Some(raw)) = (info.key.as_option(), info.message.as_option()) else {
+        let Some(key) = info.key.as_option() else {
             continue;
         };
         let Some(id) = key.id.as_ref().filter(|s| !s.is_empty()) else {
             continue;
         };
+        let from_me = key.from_me.unwrap_or_default();
+        let participant = info
+            .participant
+            .as_deref()
+            .or(key.participant.as_deref())
+            .and_then(jid);
+        use wa::web_message_info::StubType;
+        if matches!(
+            info.message_stub_type,
+            Some(StubType::REVOKE | StubType::ADMIN_REVOKE)
+        ) || info.revoke_message_timestamp.unwrap_or(0) > 0
+            || info.clear_media == Some(true)
+        {
+            db.delete_message(&chat.id, id, from_me, participant.as_deref())?;
+            continue;
+        }
+        let Some(raw) = info.message.as_option() else {
+            continue;
+        };
         let Some((kind, text)) = content(raw) else {
             continue;
         };
-        let from_me = key.from_me.unwrap_or_default();
         let sender = if from_me {
             None
         } else {
-            info.participant
-                .as_deref()
-                .or(key.participant.as_deref())
-                .and_then(jid)
-                .or_else(|| Some(chat.id.clone()))
+            participant.or_else(|| Some(chat.id.clone()))
         };
-        db.record(
+        db.record_media(
             Message {
                 chat: chat.id.clone(),
                 id: id.clone(),
@@ -175,7 +228,8 @@ pub(crate) fn history_chat(db: &Database, mut chat: wa::Conversation) -> Result<
                 kind: kind.into(),
                 text,
             },
-            false,
+            Origin::History,
+            crate::media::ImageRef::capture(raw.get_base_message(), kind),
         )?;
     }
     Ok(())
@@ -195,6 +249,12 @@ impl Store {
         let mut aliases = std::collections::HashSet::new();
         for item in batch {
             if let Some(pair) = crate::whatsapp::mapping(client, &item.info.source.chat).await? {
+                aliases.insert(pair);
+            }
+            if item.info.source.is_group
+                && let Some(pair) =
+                    crate::whatsapp::mapping(client, &item.info.source.sender).await?
+            {
                 aliases.insert(pair);
             }
         }

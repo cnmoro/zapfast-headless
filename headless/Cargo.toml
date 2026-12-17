@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 getrandom = "0.4"
 hex = "0.4"

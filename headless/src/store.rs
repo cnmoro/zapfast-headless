@@ -29,6 +29,13 @@ pub struct Message {
     pub text: Option<String>,
 }
 
+#[derive(PartialEq)]
+pub enum Origin {
+    History,
+    Live,
+    Recovery,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Database>>,
@@ -48,7 +55,7 @@ impl Store {
         let cipher: String = conn.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!cipher.is_empty(), "SQLCipher required");
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(matches!(version, 0..=2), "unsupported database version");
+        ensure!(matches!(version, 0..=3), "unsupported database version");
         conn.execute_batch(
             "PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
@@ -64,6 +71,18 @@ impl Store {
             tx.execute_batch(
                 "ALTER TABLE messages RENAME COLUMN live TO arrival;
                               UPDATE messages SET arrival=rowid WHERE arrival>0;",
+            )?;
+        }
+        if version < 3
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN image_ref BLOB;
+                 ALTER TABLE messages ADD COLUMN image_data BLOB;",
             )?;
         }
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -325,7 +344,21 @@ impl Database {
     }
 
     // Called inside the same transaction as the message insert or send confirmation.
-    pub fn record(&self, mut message: Message, live: bool) -> Result<()> {
+    pub fn record(&self, message: Message, live: bool) -> Result<()> {
+        self.record_media(
+            message,
+            if live { Origin::Live } else { Origin::History },
+            None,
+        )
+    }
+
+    pub fn record_media(
+        &self,
+        mut message: Message,
+        origin: Origin,
+        image: Option<crate::media::ImageRef>,
+    ) -> Result<()> {
+        let live = origin != Origin::History;
         message.chat = self.canonical(&message.chat)?;
         let author = if message.from_me || !message.chat.ends_with("@g.us") {
             ""
@@ -343,16 +376,41 @@ impl Database {
         {
             return Ok(());
         }
+        // A phone recovery or later history sync can fill in an old row without
+        // producing a second inbound event. Keys never enter the public JSON.
+        let image = image
+            .map(|reference| serde_json::to_vec(&reference))
+            .transpose()?;
+        if (image.is_some() || origin == Origin::Recovery)
+            && self.conn.execute(
+                "UPDATE messages SET image_ref=coalesce(image_ref,?1)
+                 WHERE chat=?2 AND id=?3 AND author=?4 AND from_me=?5
+                 AND json_extract(body,'$.kind')=?6 AND (arrival>0 OR ?7)",
+                params![
+                    image,
+                    message.chat,
+                    message.id,
+                    author,
+                    message.from_me,
+                    message.kind,
+                    origin != Origin::Live
+                ],
+            )? > 0
+        {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO chats(id,updated) VALUES (?1,?2)
             ON CONFLICT(id) DO UPDATE SET updated=max(updated,?2)",
             params![message.chat, message.timestamp],
         )?;
         let added = self.conn.execute(
-            "INSERT INTO messages(chat,id,from_me,ts,body,arrival,author)
-            VALUES (?1,?2,?3,?4,?5,CASE WHEN ?6 THEN (SELECT cursor+1 FROM monitor) ELSE 0 END,?7)
+            "INSERT INTO messages(chat,id,from_me,ts,body,arrival,author,image_ref)
+            VALUES (?1,?2,?3,?4,?5,CASE WHEN ?6 THEN (SELECT cursor+1 FROM monitor) ELSE 0 END,?7,?8)
             ON CONFLICT(chat,id,author,from_me) DO UPDATE
-            SET arrival=excluded.arrival,body=?5,ts=?4 WHERE arrival=0 AND ?6",
+            SET arrival=excluded.arrival,body=?5,ts=?4,image_ref=excluded.image_ref,
+                image_data=CASE WHEN messages.image_ref IS excluded.image_ref THEN messages.image_data END
+            WHERE arrival=0 AND ?6",
             params![
                 message.chat,
                 message.id,
@@ -360,7 +418,8 @@ impl Database {
                 message.timestamp,
                 serde_json::to_string(&message)?,
                 live,
-                author
+                author,
+                image
             ],
         )?;
         if live && added == 1 {

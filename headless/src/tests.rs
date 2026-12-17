@@ -89,7 +89,7 @@ async fn authentication_qr_expiry_and_privacy_barrier() -> Result<()> {
     let (_tmp, dir) = profile();
     let (url, link) = server(Store::open(&dir, None)?).await;
     let client = config::client(4)?;
-    for path in ["status", "qr", "messages", "chats", "events"] {
+    for path in ["status", "qr", "messages", "chats", "events", "images"] {
         let request = || client.get(format!("{url}/v1/{path}"));
         let result = request().send().await?;
         assert_eq!(result.status(), 401);
@@ -924,4 +924,305 @@ async fn all_matches_without_page_size_and_no_wait_ceiling() -> Result<()> {
         assert_eq!(page["messages"].as_array().unwrap().len(), 130);
     }
     Ok(())
+}
+
+fn png() -> Vec<u8> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()
+}
+
+fn photo_message() -> wa::Message {
+    use ring::digest;
+    let image = wa::message::ImageMessage::default()
+        .with_direct_path("/private-cdn-reference")
+        .with_file_length(png().len() as u64)
+        .with_file_sha256(digest::digest(&digest::SHA256, &png()).as_ref().to_vec())
+        .with_file_enc_sha256(vec![23u8; 32])
+        .with_media_key(vec![42u8; 32])
+        .with_caption("caption");
+    let mut raw = wa::Message::default();
+    raw.image_message = MessageField::some(image);
+    raw
+}
+
+fn photo_event(
+    id: &str,
+    raw: wa::Message,
+    recovered: bool,
+) -> whatsapp_rust::types::events::InboundMessage {
+    use whatsapp_rust::types::{
+        events::InboundMessage,
+        message::{MessageInfo, MessageSource},
+    };
+    let info = MessageInfo {
+        id: id.into(),
+        source: MessageSource {
+            chat: LID.parse().unwrap(),
+            sender: LID.parse().unwrap(),
+            sender_alt: Some(PHONE.parse().unwrap()),
+            ..Default::default()
+        },
+        timestamp: whatsapp_rust::wacore::time::from_secs(100).unwrap(),
+        unavailable_request_id: recovered.then(|| "phone-reply".into()),
+        ..Default::default()
+    };
+    InboundMessage::builder()
+        .message(Arc::new(raw))
+        .info(Arc::new(info))
+        .build()
+}
+
+struct Photos {
+    store: Store,
+    downloads: AtomicUsize,
+    requests: AtomicUsize,
+}
+
+#[whatsapp_rust::async_trait]
+impl media::ImageSource for Photos {
+    async fn download_image(&self, _: &media::ImageRef, message: &Message) -> Result<Vec<u8>> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        let mut bytes = png();
+        if message.id == "lock" {
+            self.store.run(|db| db.set_lock(PHONE, true, 1000)).await?;
+        } else if message.id == "corrupt" {
+            bytes[20] ^= 1;
+        }
+        Ok(bytes)
+    }
+    async fn recover_image(self: Arc<Self>, _: &Message) -> Result<()> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn images_verify_before_cache_and_recheck_visibility_after_download() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let store = Store::open(&dir, Some("dest".into()))?;
+    store.run(|db| {
+        for id in ["photo","lock","corrupt"] {
+            ingest::incoming(db, &photo_event(id,photo_message(),false))?;
+        }
+        let page = db.events(0,None,false,10)?;
+        assert_eq!(page["messages"][0]["kind"], "image");
+        assert_eq!(page["messages"][0]["text"], "caption");
+        assert!(!page.to_string().contains("private-cdn-reference"));
+        let leaked:bool = db.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE body LIKE '%private-cdn-reference%' OR body LIKE '%media_key%')",[],|r| r.get(0))?;
+        assert!(!leaked);
+        Ok(())
+    }).await?;
+    let photos = Arc::new(Photos {
+        store: store.clone(),
+        downloads: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+    });
+    let (url, link) = server(store.clone()).await;
+    let client = config::client(5)?;
+    let get = |id: &str| {
+        client
+            .get(format!("{url}/v1/images"))
+            .query(&[("chat", PHONE), ("id", id)])
+            .bearer_auth(TOKEN)
+    };
+    assert_eq!(get("photo").send().await?.status(), 503);
+    let mut ready = connected(Arc::new(Fake(AtomicUsize::new(0))));
+    ready.media = Some(photos.clone());
+    link.send_replace(ready);
+    assert_eq!(
+        get("photo")
+            .query(&[("from_me", true)])
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    for _ in 0..2 {
+        let result = get("photo").query(&[("sender", PHONE)]).send().await?;
+        assert_eq!(result.status(), 200);
+        assert_eq!(result.headers()["content-type"], "image/png");
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        assert_eq!(result.bytes().await?, png());
+    }
+    assert_eq!(photos.downloads.load(Ordering::SeqCst), 1);
+    Store::open(&dir, None)?
+        .run(|db| {
+            let image = db.image(PHONE, "photo", None, None, true)?.unwrap();
+            assert_eq!(image.data, Some(png()));
+            Ok(())
+        })
+        .await?;
+    store
+        .run(|db| db.delete_message(PHONE, "photo", false, None))
+        .await?;
+    assert_eq!(get("photo").send().await?.status(), 404);
+    assert_eq!(get("corrupt").send().await?.status(), 415);
+    store
+        .run(|db| {
+            assert!(
+                db.image(PHONE, "corrupt", None, None, true)?
+                    .unwrap()
+                    .data
+                    .is_none()
+            );
+            Ok(())
+        })
+        .await?;
+    assert_eq!(get("lock").send().await?.status(), 404);
+    assert_eq!(get("lock").send().await?.status(), 404);
+    assert_eq!(photos.downloads.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_recovery_preserves_history_cursor_until_a_real_live_arrival() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let store = Store::open(&dir, Some("dest".into()))?;
+    store
+        .run(|db| {
+            db.record(
+                Message {
+                    kind: "image".into(),
+                    ..fixture("old")
+                },
+                false,
+            )
+        })
+        .await?;
+    let (url, link) = server(store.clone()).await;
+    let photos = Arc::new(Photos {
+        store: store.clone(),
+        downloads: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+    });
+    let mut ready = connected(Arc::new(Fake(AtomicUsize::new(0))));
+    ready.media = Some(photos.clone());
+    link.send_replace(ready);
+    let client = config::client(5)?;
+    let get = || {
+        client
+            .get(format!("{url}/v1/images"))
+            .query(&[("chat", PHONE), ("id", "old")])
+            .bearer_auth(TOKEN)
+    };
+    let pending = get().send().await?;
+    assert_eq!(pending.status(), 202);
+    assert_eq!(
+        pending.json::<Value>().await?["error"],
+        "image_sync_pending"
+    );
+    assert_eq!(photos.requests.load(Ordering::SeqCst), 1);
+    store
+        .run(|db| {
+            for _ in 0..2 {
+                ingest::incoming(db, &photo_event("old", photo_message(), true))?;
+            }
+            assert_eq!(db.cursor()?, 0);
+            assert_eq!(db.counts()?["pending"], 0);
+            Ok(())
+        })
+        .await?;
+    assert_eq!(get().send().await?.bytes().await?, png());
+    store
+        .run(|db| {
+            for recovered in [false, true, false] {
+                ingest::incoming(db, &photo_event("old", photo_message(), recovered))?;
+            }
+            assert_eq!(db.cursor()?, 1);
+            assert_eq!(db.counts()?["pending"], 1);
+            assert_eq!(
+                db.image(PHONE, "old", None, None, true)?.unwrap().data,
+                Some(png())
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn album_photos_and_group_authors_resolve_without_guessing() -> Result<()> {
+    use whatsapp_rust::wacore::proto_helpers::wrap_as_album_child;
+    let (_tmp, dir) = profile();
+    Store::open(&dir, None)?
+        .run(|db| {
+            let album =
+                wrap_as_album_child(photo_message(), wa::MessageKey::default().with_id("album"));
+            ingest::incoming(db, &photo_event("child", album, false))?;
+            assert!(
+                db.image(PHONE, "child", None, None, true)?
+                    .unwrap()
+                    .reference
+                    .is_some()
+            );
+            let group = "1234@g.us";
+            let other = "12025550124@s.whatsapp.net";
+            for sender in [LID, other] {
+                let mut event = photo_event("shared", photo_message(), false);
+                let source = &mut Arc::make_mut(&mut event.info).source;
+                source.chat = group.parse()?;
+                source.is_group = true;
+                source.sender = sender.parse()?;
+                source.sender_alt = if sender == LID {
+                    Some(PHONE.parse()?)
+                } else {
+                    None
+                };
+                ingest::incoming(db, &event)?;
+            }
+            assert!(db.image(group, "shared", None, None, false)?.is_none());
+            assert!(
+                db.image(group, "shared", Some(false), Some(PHONE), false)?
+                    .is_some()
+            );
+            db.delete_message(group, "shared", false, Some(PHONE))?;
+            assert!(db.image(group, "shared", None, Some(LID), false)?.is_none());
+            assert_eq!(
+                db.image(group, "shared", None, None, false)?
+                    .unwrap()
+                    .message
+                    .sender
+                    .as_deref(),
+                Some(other)
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn nested_private_images_and_history_revocations_are_unavailable() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, None)?
+        .run(|db| {
+            for once in [true, false] {
+                let mut inner = wa::message::FutureProofMessage::default();
+                inner.message = MessageField::some(photo_message());
+                let mut envelope = wa::Message::default();
+                if once {
+                    envelope.view_once_message_v2 = MessageField::some(inner);
+                } else {
+                    envelope.ephemeral_message = MessageField::some(inner);
+                }
+                let mut copy = wa::message::DeviceSentMessage::default();
+                copy.message = MessageField::some(envelope);
+                let mut raw = wa::Message::default();
+                raw.device_sent_message = MessageField::some(copy);
+                ingest::incoming(db, &photo_event("hidden", raw, false))?;
+                assert!(db.image(PHONE, "hidden", None, None, true)?.is_none());
+            }
+            ingest::incoming(db, &photo_event("deleted", photo_message(), false))?;
+            let mut info = wa::WebMessageInfo::default();
+            info.key = MessageField::some(wa::MessageKey::default().with_id("deleted"));
+            info.message_stub_type = Some(wa::web_message_info::StubType::REVOKE);
+            let mut entry = wa::HistorySyncMsg::default();
+            entry.message = MessageField::some(info);
+            let mut chat = wa::Conversation::default();
+            chat.id = PHONE.into();
+            chat.messages.push(entry);
+            ingest::history_chat(db, chat)?;
+            ingest::incoming(db, &photo_event("deleted", photo_message(), true))?;
+            assert!(db.image(PHONE, "deleted", None, None, true)?.is_none());
+            Ok(())
+        })
+        .await
 }

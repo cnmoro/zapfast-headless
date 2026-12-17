@@ -76,6 +76,7 @@ fn mcp(flag: Option<&str>, allow: bool) {
         .collect();
     assert!(names.contains(&"get_status"));
     assert!(names.contains(&"list_messages"));
+    assert!(names.contains(&"get_image"));
     assert!(names.contains(&"list_chats"));
     assert!(names.contains(&"wait_for_messages"));
     assert_eq!(names.contains(&"send_text"), allow);
@@ -119,6 +120,10 @@ async fn incoming_alerts_are_content_free_and_message_waits_are_cancellable() {
     let port = listener.local_addr().unwrap().port().to_string();
     let app = Router::new().route("/v1/status",get(||async {
         Json(json!({"state":"connected","monitoring":{"enabled":true,"active":true,"cursor":5}}))
+    })).route("/v1/images",get(|Query(q):Query<HashMap<String,String>>| async move {
+        assert_eq!(q["id"], "example");
+        assert_eq!(q["chat"], "1234@g.us");
+        ([("content-type", "image/png")], b"png".as_slice())
     })).route("/v1/events",get(|Query(q):Query<HashMap<String,String>>|async move {
         if q["cursor"]=="6" { std::future::pending::<()>().await; }
         assert_eq!(q["cursor"],"5");
@@ -202,6 +207,17 @@ async fn incoming_alerts_are_content_free_and_message_waits_are_cancellable() {
         json!({"name":"get_status","arguments":{}}),
     );
     assert_eq!(next()["id"], 7);
+    send(
+        Some(8),
+        "tools/call",
+        json!({"name":"get_image","arguments":{"chat":"1234@g.us","id":"example"}}),
+    );
+    let photo = next();
+    assert_eq!(photo["id"], 8);
+    assert_eq!(
+        photo["result"]["content"][0],
+        json!({"type":"image","mimeType":"image/png","data":"cG5n"})
+    );
     send(
         None,
         "notifications/cancelled",

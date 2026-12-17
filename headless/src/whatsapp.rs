@@ -111,6 +111,7 @@ pub struct Link {
     pub me: Option<String>,
     pub qr: Option<(Instant, String)>,
     pub sender: Option<Arc<dyn Sender>>,
+    pub media: Option<Arc<dyn crate::media::ImageSource>>,
     // Shared only by clones of the current connection. Never use this cache for sends.
     pub read_numbers: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (Instant, String)>>>,
 }
@@ -122,6 +123,7 @@ impl Link {
             me: None,
             qr: None,
             sender: None,
+            media: None,
             read_numbers: Default::default(),
         }
     }
@@ -258,11 +260,21 @@ async fn change(store: &Store, client: &Client, event: Arc<Event>) -> Result<()>
         None => None,
     };
     let chat = jid.map(|j| j.to_user_jid().to_non_ad_string());
+    let participant_alias = if let Event::DeleteMessageForMeUpdate(e) = &*event
+        && let Some(sender) = &e.participant_jid
+    {
+        mapping(client, sender).await?
+    } else {
+        None
+    };
     store
         .run(move |db| {
             let tx = db.conn.unchecked_transaction()?;
             db.bind(&owner)?;
             if let Some((lid, phone)) = alias {
+                db.alias(&lid, &phone)?;
+            }
+            if let Some((lid, phone)) = participant_alias {
                 db.alias(&lid, &phone)?;
             }
             if let Event::ServerAck(ack) = &*event {
@@ -373,6 +385,7 @@ impl Connection {
                     let mut ready = Link::new("connected");
                     ready.me = Some(account(&self.client)?);
                     ready.sender = Some(self.client.clone());
+                    ready.media = Some(self.client.clone());
                     ready
                 }
                 Update::Protocol(event) => match &*event {

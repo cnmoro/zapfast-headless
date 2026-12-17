@@ -80,6 +80,19 @@ pub struct Events {
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct GetImage {
+    /// Chat JID returned by list_messages or wait_for_messages.
+    pub chat: String,
+    /// WhatsApp message id, copied exactly from the message.
+    pub id: String,
+    /// Optional sender JID to disambiguate group messages.
+    pub sender: Option<String>,
+    /// Optional direction from the message.
+    pub from_me: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendText {
     /// Destination JID from list_chats or international phone with country code.
     pub chat: String,
@@ -118,6 +131,7 @@ pub fn router(
         .route("/v1/qr", get(qr))
         .route("/v1/chats", get(chats))
         .route("/v1/events", get(events))
+        .route("/v1/images", get(image))
         .route("/v1/messages", get(messages).post(send))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
@@ -326,6 +340,107 @@ async fn messages(
         return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"));
     }
     Ok(Json(result))
+}
+
+async fn image(
+    State(mut app): State<App>,
+    params: Result<Query<GetImage>, QueryRejection>,
+) -> Result<Response, Error> {
+    let query = Arc::new(params.map_err(|_| INVALID)?.0);
+    if query.id.is_empty()
+        || query.id.contains('\0')
+        || query.sender.as_deref().is_some_and(|jid| !valid_chat(jid))
+    {
+        return Err(INVALID);
+    }
+    let unavailable = || Error(StatusCode::NOT_FOUND, "image_unavailable");
+    let offline = || Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
+    let link = app.link.borrow_and_update().clone();
+    let source = link
+        .media
+        .clone()
+        .filter(|_| link.sender.is_some())
+        .ok_or_else(offline)?;
+    let filter = read_chat(&app.db, &link, Some(&query.chat)).await?;
+    let lookup = move |db: &crate::store::Database, with_data| {
+        if filter.hidden(db)? {
+            return Ok(None);
+        }
+        db.image(
+            filter.target.as_deref().unwrap_or_default(),
+            &query.id,
+            query.from_me,
+            query.sender.as_deref(),
+            with_data,
+        )
+    };
+    let initial = lookup.clone();
+    let stored = app
+        .db
+        .run(move |db| initial(db, true))
+        .await?
+        .ok_or_else(unavailable)?;
+    if app.link.has_changed().unwrap_or(true) {
+        return Err(offline());
+    }
+    if !matches!(
+        stored.message.kind.as_str(),
+        "image" | "sticker" | "document"
+    ) {
+        return Err(unavailable());
+    }
+    let Some(reference) = stored.reference else {
+        if stored.message.kind == "document" {
+            return Err(unavailable());
+        }
+        source
+            .recover_image(&stored.message)
+            .await
+            .map_err(|_| Error(StatusCode::BAD_GATEWAY, "image_recovery_failed"))?;
+        return Ok((StatusCode::ACCEPTED,Json(json!({
+            "error":"image_sync_pending",
+            "hint":"Requested this image from your linked phone. Retry get_image after it syncs."
+        }))).into_response());
+    };
+    let cached = stored.data.is_some();
+    let bytes = match stored.data {
+        Some(bytes) => bytes,
+        None => source
+            .download_image(&reference, &stored.message)
+            .await
+            .map_err(|_| Error(StatusCode::BAD_GATEWAY, "image_download_failed"))?,
+    };
+    let mime = reference
+        .mime(&bytes)
+        .ok_or(Error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image"))?;
+    // An image may have been locked, deleted or replaced during the network round trip.
+    let bytes = app
+        .db
+        .run(move |db| {
+            let Some(current) = lookup(db, false)? else {
+                return Ok(None);
+            };
+            if current.reference.as_ref() != Some(&reference) {
+                return Ok(None);
+            }
+            if !cached {
+                db.cache_image(&current, &bytes)?;
+            }
+            Ok(Some(bytes))
+        })
+        .await?
+        .ok_or_else(unavailable)?;
+    if app.link.has_changed().unwrap_or(true) {
+        return Err(offline());
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn events(

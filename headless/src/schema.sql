@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS chats(
 );
 CREATE TABLE IF NOT EXISTS messages(
     chat TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, from_me INTEGER NOT NULL,
-    ts INTEGER NOT NULL, body TEXT NOT NULL, arrival INTEGER NOT NULL,
+    ts INTEGER NOT NULL, body TEXT NOT NULL, arrival INTEGER NOT NULL, image_ref BLOB, image_data BLOB,
     PRIMARY KEY(chat,id,author,from_me)
 );
 CREATE INDEX IF NOT EXISTS timeline ON messages(chat,ts);
@@ -32,4 +32,4 @@ CREATE TABLE IF NOT EXISTS removed(
 CREATE TABLE IF NOT EXISTS cleared(chat TEXT PRIMARY KEY, through INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS message_author ON messages(author);
 CREATE INDEX IF NOT EXISTS removed_author ON removed(author);
-PRAGMA user_version=2;
+PRAGMA user_version=3;

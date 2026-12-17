@@ -5,6 +5,7 @@ mod ingest;
 #[path = "../../src/backend/worker/link_watch.rs"]
 mod link_watch;
 mod mcp;
+mod media;
 mod store;
 #[path = "../../src/transport.rs"]
 mod transport;

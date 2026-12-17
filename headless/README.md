@@ -66,6 +66,7 @@ zapfast_api messages --get --data-urlencode 'q=reunião' --data-urlencode 'limit
 | `GET /v1/qr` | SVG em memória. Aceita `format=terminal`. Retorna 409 quando não há código válido. |
 | `GET /v1/chats` | `chats` com `chat`, `name` e `timestamp`. Filtro opcional `q`. |
 | `GET /v1/messages` | `messages` da conversa `chat` ou busca por `q`. É preciso informar pelo menos um dos dois. |
+| `GET /v1/images` | Imagem em bytes. Exige `chat` e `id` da mensagem. Aceita `sender` e `from_me` para distinguir autores e direções. |
 | `GET /v1/events` | Aguarda mensagens novas. Aceita `chat`, `cursor`, `timeout_seconds`, `include_sent` e `limit`. |
 | `POST /v1/messages` | Envia texto. Exige JSON com `chat`, `text` e `request_id`. |
 
@@ -110,9 +111,19 @@ Guarde o `cursor` da resposta depois de processar `messages`, em ordem de chegad
 
 Cada consumidor deve manter um cursor por conta e filtro. O padrão inclui apenas recebidas. Use `include_sent=true` para incluir envios. O campo `chat` restringe a uma conversa. Os parâmetros `limit` e `timeout_seconds` são opcionais. Um prazo positivo define os segundos de espera. Zero consulta os eventos já disponíveis sem aguardar novos. A consulta ao registro de um telefone ainda pode levar algum tempo. Uma identidade do WhatsApp ainda sem associação com o número de telefone pode ficar de fora do filtro por número. Nesse caso, use o JID atual da conversa e confira `list_messages` quando a associação mudar. Mensagens excluídas ou ocultas saem também do monitoramento.
 
+## Acesso a imagens
+
+Para ver uma foto no MCP, localize a mensagem com `list_messages` ou `wait_for_messages`. Chame `get_image` com os campos `chat` e `id` da mensagem. Copie também `sender` e `from_me` quando disponíveis, especialmente em grupos. O resultado contém um bloco MCP do tipo `image`, que exige um cliente e um modelo com suporte a imagens. No Codex com `functions.exec`, use `image(resultado.content[0])` para apresentar esse bloco ao modelo.
+
+A API aceita os mesmos parâmetros na rota autenticada `GET /v1/images`. Em caso de sucesso, devolve HTTP 200 com `Content-Type` da imagem (JPEG, PNG, WebP ou GIF). A rota atende fotos, figurinhas e documentos identificados como imagem. Nos webhooks, use os campos da mensagem em `data` para buscar a imagem. Listas, eventos e webhooks omitem o arquivo, a chave de mídia e o endereço de download.
+
+Na primeira consulta, o serviço baixa e verifica o arquivo e o guarda no banco local criptografado junto da mensagem. A exclusão sincronizada da mensagem remove também a cópia em cache. Conversas trancadas ou temporárias conhecidas e mídias de visualização única ficam indisponíveis.
+
+Para fotos e figurinhas anteriores à atualização, o serviço pode solicitar os dados ausentes ao celular vinculado. Se receber `image_sync_pending` (HTTP 202), aguarde a sincronização e tente novamente. O serviço também pode solicitar ao celular a renovação de um link expirado. A recuperação depende da disponibilidade do arquivo no WhatsApp ou no aparelho. Documentos antigos sem metadados de mídia dependem de uma nova sincronização do histórico.
+
 ## MCP por stdio
 
-Inicie `serve` antes do cliente MCP. Cada cliente abre um subprocesso leve com `mcp`. Por padrão, estão disponíveis `get_status`, `list_chats`, `list_messages`, `wait_for_messages` e `send_text`. A ferramenta `get_status` informa `send_enabled`. O QR fica reservado à CLI e à API.
+Inicie `serve` antes do cliente MCP. Cada cliente abre um subprocesso leve com `mcp`. Por padrão, estão disponíveis `get_status`, `list_chats`, `list_messages`, `get_image`, `wait_for_messages` e `send_text`. A ferramenta `get_status` informa `send_enabled`. O QR fica reservado à CLI e à API.
 
 **Ao atualizar**, a configuração antiga com apenas `mcp` passa a permitir envio. Para expor apenas leitura e monitoramento, use `mcp --read-only`. A opção antiga `--allow-send` continua aceita. Reinicie o daemon e reconecte os clientes após atualizar o executável. A migração do banco é automática e exige esta versão ou superior para reabrir o arquivo.
 
@@ -207,7 +218,7 @@ Elimine duplicatas pelo `id` do evento em armazenamento persistente e responda 2
 ## Escopo e limites
 
 - Uma conta por processo. Arquivo local independente, com a parcela de histórico que o telefone sincronizar. Chunks ausentes ou interrompidos podem não ser recuperados. O armazenamento local e a fila não têm expurgo periódico automático.
-- Texto em conversas individuais e grupos. Imagens, vídeos, áudios, documentos e figurinhas aparecem como tipo e legenda disponível. Não há envio de arquivos, chamadas ou download de mídia nesta versão.
+- Texto em conversas individuais e grupos. As listas mostram o tipo e a legenda disponível das mídias. O download atende imagens nos formatos descritos acima. Esta versão não oferece envio de arquivos, chamadas ou download de áudio e vídeo.
 - A camada oculta conversas trancadas e temporárias conhecidas, ignora mídia de visualização única e trata exclusões locais sincronizadas. A proteção depende dos eventos e mapeamentos entregues pelo protocolo. Não há espelhamento integral de edições, revogações e mudanças feitas no celular. Webhooks entregues não podem ser recolhidos.
 - A captura de mensagens criptografadas usa o mecanismo de persistência antes da confirmação do SDK. A fila é gravada na mesma transação. Recuperações e históricos têm garantias diferentes. Não dependa da API como cópia integral do aparelho.
 
