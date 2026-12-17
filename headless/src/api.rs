@@ -313,6 +313,22 @@ async fn read_chat(db: &Store, link: &Link, input: Option<&str>) -> Result<ReadF
     })
 }
 
+// Include the retrieval step in the result itself. An agent may only see
+// this page, without the MCP tool descriptions from the initial handshake.
+fn message_page(mut page: Value) -> Json<Value> {
+    if page["messages"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|m| m["image"].is_object()))
+    {
+        page["image_access"] = json!({
+            "http": "GET /v1/images",
+            "mcp": "To view a requested image, call get_image with that message's image.arguments. The image is returned separately as native image content.",
+            "codex": "In the next functions.exec call, copy the selected message's image.arguments JSON into tools.mcp__zapfast__get_image and render the returned image block with image(result.content[0])."
+        });
+    }
+    Json(page)
+}
+
 async fn messages(
     State(mut app): State<App>,
     params: Result<Query<Messages>, QueryRejection>,
@@ -339,7 +355,7 @@ async fn messages(
     if app.link.has_changed().unwrap_or(true) {
         return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"));
     }
-    Ok(Json(result))
+    Ok(message_page(result))
 }
 
 async fn image(
@@ -509,7 +525,7 @@ async fn poll_events(
         if batch["messages"].as_array().is_some_and(|m| !m.is_empty())
             || deadline.is_some_and(|end| tokio::time::Instant::now() >= end)
         {
-            return Ok(Json(batch));
+            return Ok(message_page(batch));
         }
         after = batch["cursor"].as_i64().ok_or(INVALID)?;
         if let Some(end) = deadline {

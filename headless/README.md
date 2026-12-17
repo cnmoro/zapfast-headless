@@ -113,7 +113,19 @@ Cada consumidor deve manter um cursor por conta e filtro. O padrão inclui apena
 
 ## Acesso a imagens
 
-Para ver uma foto no MCP, localize a mensagem com `list_messages` ou `wait_for_messages`. Chame `get_image` com os campos `chat` e `id` da mensagem. Copie também `sender` e `from_me` quando disponíveis, especialmente em grupos. O resultado contém um bloco MCP do tipo `image`, que exige um cliente e um modelo com suporte a imagens. No Codex com `functions.exec`, use `image(resultado.content[0])` para apresentar esse bloco ao modelo.
+Para ver uma foto no MCP, localize a mensagem com `list_messages` ou `wait_for_messages`. A resposta inclui `image_access` e cada foto traz `image.tool` e `image.arguments`. Passe o objeto `image.arguments` diretamente a `get_image`. Ele identifica a mensagem por `chat`, `id`, `from_me` e, quando disponível, `sender`. O resultado contém um bloco MCP do tipo `image`, que exige um cliente e um modelo com suporte a imagens.
+
+No Codex com `functions.exec`, o exemplo abaixo abre a foto mais recente entre as dez últimas mensagens da conversa escolhida. Substitua o JID de exemplo pelo da conversa.
+
+```js
+const pagina = await tools.mcp__zapfast__list_messages({chat: "12025550123@s.whatsapp.net", limit: 10})
+const mensagem = pagina.structuredContent?.messages?.find(m => m.kind === "image")
+if (mensagem?.image) {
+  const foto = await tools.mcp__zapfast__get_image(mensagem.image.arguments)
+  if (foto.content[0]?.type === "image") image(foto.content[0])
+  else text(foto.structuredContent ?? foto.content)
+}
+```
 
 A API aceita os mesmos parâmetros na rota autenticada `GET /v1/images`. Em caso de sucesso, devolve HTTP 200 com `Content-Type` da imagem (JPEG, PNG, WebP ou GIF). A rota atende fotos, figurinhas e documentos identificados como imagem. Nos webhooks, use os campos da mensagem em `data` para buscar a imagem. Listas, eventos e webhooks omitem o arquivo, a chave de mídia e o endereço de download.
 

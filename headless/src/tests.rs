@@ -997,6 +997,91 @@ impl media::ImageSource for Photos {
 }
 
 #[tokio::test]
+async fn history_and_live_events_give_the_agent_usable_image_arguments() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let store = Store::open(&dir, None)?;
+    store
+        .run(|db| {
+            ingest::incoming(db, &photo_event("photo", photo_message(), false))?;
+            db.record(fixture("plain"), true)?;
+            db.record(
+                Message {
+                    kind: "document".into(),
+                    ..fixture("file")
+                },
+                true,
+            )
+        })
+        .await?;
+    let (url, link) = server(store.clone()).await;
+    let photos = Arc::new(Photos {
+        store: store.clone(),
+        downloads: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+    });
+    let mut ready = connected(Arc::new(Fake(AtomicUsize::new(0))));
+    ready.media = Some(photos.clone());
+    link.send_replace(ready);
+    let client = config::client(5)?;
+    let get = |path: &str| client.get(format!("{url}/v1/{path}")).bearer_auth(TOKEN);
+    for path in [
+        "messages?limit=10",
+        "events?cursor=0&timeout_seconds=0&limit=1",
+    ] {
+        let response = get(path)
+            .query(&[("chat", PHONE)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let messages = response["messages"].as_array().unwrap();
+        let photo = messages.iter().find(|m| m["kind"] == "image").unwrap();
+        assert!(
+            messages
+                .iter()
+                .filter(|m| m["kind"] != "image")
+                .all(|m| m.get("image").is_none())
+        );
+        assert_eq!(photo["image"]["tool"], "get_image");
+        assert!(
+            response["image_access"]["mcp"]
+                .as_str()
+                .unwrap()
+                .contains("get_image")
+        );
+        assert!(!response.to_string().contains("private-cdn-reference"));
+        assert_eq!(photos.requests.load(Ordering::SeqCst), 0);
+        let args: api::GetImage = serde_json::from_value(photo["image"]["arguments"].clone())?;
+        assert_eq!(args.sender.as_deref(), Some(LID));
+        assert_eq!(args.from_me, Some(false));
+        assert_eq!(
+            get("images")
+                .query(&args)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?,
+            png()
+        );
+    }
+    assert_eq!(photos.downloads.load(Ordering::SeqCst), 1);
+    store
+        .run(|db| db.delete_message(PHONE, "photo", false, None))
+        .await?;
+    let page = get("messages")
+        .query(&[("chat", PHONE)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(page.get("image_access").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn images_verify_before_cache_and_recheck_visibility_after_download() -> Result<()> {
     let (_tmp, dir) = profile();
     let store = Store::open(&dir, Some("dest".into()))?;
@@ -1170,11 +1255,31 @@ async fn album_photos_and_group_authors_resolve_without_guessing() -> Result<()>
                 ingest::incoming(db, &event)?;
             }
             assert!(db.image(group, "shared", None, None, false)?.is_none());
+            let page = db.messages(Some(group), "", 10, 0)?;
+            let selected = page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["sender"] == LID)
+                .unwrap();
+            let args: api::GetImage =
+                serde_json::from_value(selected["image"]["arguments"].clone())?;
+            let fetch = || {
+                db.image(
+                    &args.chat,
+                    &args.id,
+                    args.from_me,
+                    args.sender.as_deref(),
+                    false,
+                )
+            };
+            assert_eq!(fetch()?.unwrap().message.sender.as_deref(), Some(LID));
             assert!(
                 db.image(group, "shared", Some(false), Some(PHONE), false)?
                     .is_some()
             );
             db.delete_message(group, "shared", false, Some(PHONE))?;
+            assert!(fetch()?.is_none());
             assert!(db.image(group, "shared", None, Some(LID), false)?.is_none());
             assert_eq!(
                 db.image(group, "shared", None, None, false)?

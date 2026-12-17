@@ -36,6 +36,22 @@ pub enum Origin {
     Recovery,
 }
 
+// Enrich reads only. Older rows can request their missing photo from the
+// phone. Documents qualify only when we have identified an image attachment.
+fn listed_message(body: &str, has_image_ref: bool) -> Result<Value> {
+    let mut message: Value = serde_json::from_str(body)?;
+    if has_image_ref || matches!(message["kind"].as_str(), Some("image" | "sticker")) {
+        let mut arguments = json!({
+            "chat": message["chat"], "id": message["id"], "from_me": message["from_me"],
+        });
+        if let Some(sender) = message["sender"].as_str().filter(|s| valid_chat(s)) {
+            arguments["sender"] = json!(sender);
+        }
+        message["image"] = json!({"tool":"get_image", "arguments":arguments});
+    }
+    Ok(message)
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Database>>,
@@ -481,19 +497,18 @@ impl Database {
             "?1 IS NULL"
         };
         let sql = format!(
-            "SELECT body FROM messages m JOIN chats c ON m.chat=c.id
+            "SELECT body,image_ref IS NOT NULL FROM messages m JOIN chats c ON m.chat=c.id
             WHERE NOT c.locked AND NOT c.temporary AND NOT c.ambiguous AND {condition}
             AND (?2='' OR instr(lower(json_extract(body,'$.text')),lower(?2)))
             ORDER BY ts DESC, m.rowid DESC LIMIT ?3 OFFSET ?4"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![chat, q, limit, offset], |row| {
-                row.get::<_, String>(0)
-            })?
-            .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"messages":rows}))
+        let mut rows = stmt.query(params![chat, q, limit, offset])?;
+        let mut messages = vec![];
+        while let Some(row) = rows.next()? {
+            messages.push(listed_message(&row.get::<_, String>(0)?, row.get(1)?)?);
+        }
+        Ok(json!({"messages":messages}))
     }
 
     pub fn cursor(&self) -> Result<i64> {
@@ -511,7 +526,7 @@ impl Database {
     ) -> Result<Value> {
         let chat = chat.map(|id| self.canonical(id)).transpose()?;
         let mut stmt = self.conn.prepare(
-            "SELECT m.arrival,m.body FROM messages m JOIN chats c ON c.id=m.chat
+            "SELECT m.arrival,m.body,m.image_ref IS NOT NULL FROM messages m JOIN chats c ON c.id=m.chat
              WHERE m.arrival>0 AND m.arrival>?1 AND (?2 IS NULL OR m.chat=?2)
              AND (?3 OR NOT m.from_me) AND NOT c.locked AND NOT c.temporary AND NOT c.ambiguous
              ORDER BY m.arrival LIMIT ?4",
@@ -533,7 +548,7 @@ impl Database {
                 return Ok(json!({"messages":messages,"cursor":cursor,"has_more":true}));
             }
             cursor = row.get(0)?;
-            messages.push(serde_json::from_str::<Value>(&row.get::<_, String>(1)?)?);
+            messages.push(listed_message(&row.get::<_, String>(1)?, row.get(2)?)?);
         }
         Ok(json!({"messages":messages,"cursor":self.cursor()?,"has_more":false}))
     }
