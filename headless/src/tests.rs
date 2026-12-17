@@ -1,0 +1,549 @@
+use super::*;
+use crate::{
+    store::{Message, Store},
+    whatsapp::Sender,
+};
+use anyhow::Result;
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use ring::hmac;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::{Mutex, mpsc};
+use whatsapp_rust::prelude::{MessageBuilderExt, MessageField, wa};
+
+const PHONE: &str = "12025550123@s.whatsapp.net";
+const LID: &str = "12345@lid";
+const TOKEN: &str = "validation-token-0123456789abcdef";
+const SECRET: &str = "validation-secret-0123456789abcdef";
+
+fn profile() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    config::init(&dir).unwrap();
+    (tmp, dir)
+}
+
+fn fixture(id: &str) -> Message {
+    Message {
+        chat: PHONE.into(),
+        id: id.into(),
+        sender: Some(PHONE.into()),
+        from_me: false,
+        timestamp: 50,
+        kind: "text".into(),
+        text: Some("private fixture".into()),
+    }
+}
+
+async fn listen(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+struct Fake(AtomicUsize);
+
+#[whatsapp_rust::async_trait]
+impl Sender for Fake {
+    fn next_id(&self) -> String {
+        format!("out-{}", self.0.load(Ordering::SeqCst))
+    }
+    async fn resolve(&self, chat: String, _: bool) -> Result<(String, Option<(String, String)>)> {
+        Ok((chat, None))
+    }
+    async fn send_text(&self, message: &Message) -> Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if message.text.as_deref() == Some("ambiguous") {
+            bail!("simulated timeout")
+        }
+        Ok(())
+    }
+}
+
+fn connected(fake: Arc<Fake>) -> Link {
+    let mut link = Link::new("connected");
+    link.sender = Some(fake);
+    link
+}
+
+async fn server(store: Store) -> (String, watch::Sender<Link>) {
+    let (tx, rx) = watch::channel(Link::new("syncing"));
+    let router = api::router(store, rx, TOKEN.into(), Arc::new(Mutex::new(())));
+    (listen(router).await, tx)
+}
+
+#[tokio::test]
+async fn authentication_qr_expiry_and_privacy_barrier() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let (url, link) = server(Store::open(&dir, None)?).await;
+    let client = config::client(4)?;
+    for path in ["status", "qr", "messages", "chats"] {
+        let request = || client.get(format!("{url}/v1/{path}"));
+        let result = request().send().await?;
+        assert_eq!(result.status(), 401);
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        assert_eq!(
+            request()
+                .bearer_auth(TOKEN)
+                .header("Origin", "null")
+                .send()
+                .await?
+                .status(),
+            403
+        );
+    }
+    let get = |path: &str| client.get(format!("{url}/v1/{path}")).bearer_auth(TOKEN);
+    assert_eq!(get("chats").send().await?.status(), 503);
+    assert_eq!(get("messages?q=test").send().await?.status(), 503);
+    let mut pairing = Link::new("pairing");
+    pairing.qr = Some((
+        Instant::now() + Duration::from_secs(5),
+        "synthetic-secret".into(),
+    ));
+    link.send_replace(pairing.clone());
+    assert!(
+        !get("status")
+            .send()
+            .await?
+            .text()
+            .await?
+            .contains("synthetic-secret")
+    );
+    let qr = get("qr").send().await?;
+    assert_eq!(qr.headers()["content-type"], "image/svg+xml");
+    assert!(qr.text().await?.contains("<svg"));
+    pairing.qr.as_mut().unwrap().0 = Instant::now();
+    link.send_replace(pairing);
+    assert_eq!(get("qr").send().await?.status(), 409);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_send_replay_ack_and_search() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let db = Store::open(&dir, Some("local".into()))?;
+    let (url, link) = server(db.clone()).await;
+    let fake = Arc::new(Fake(AtomicUsize::new(0)));
+    let client = config::client(5)?;
+    let send = |key: &str, chat: &str, text: &str| {
+        client
+            .post(format!("{url}/v1/messages"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"chat":chat,"text":text,"request_id":key}))
+            .send()
+    };
+    assert_eq!(send("once", PHONE, "hi").await?.status(), 503);
+    link.send_replace(connected(fake.clone()));
+    for bad in [
+        "123",
+        "abc@lid",
+        "1:4@s.whatsapp.net",
+        "status@broadcast",
+        "12-3-4@g.us",
+        "00000000",
+    ] {
+        assert_eq!(send("bad", bad, "hi").await?.status(), 400);
+    }
+    assert_eq!(send("bad", PHONE, " ").await?.status(), 400);
+    let response = send("once", "+12025550123", "hi")
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(response["status"], "submitted");
+    assert_eq!(response["chat"], PHONE);
+    assert_eq!(send("once", PHONE, "bye").await?.status(), 409);
+    db.run(|db| {
+        db.ack("out-0", Some("12345678@s.whatsapp.net"), true, None)?;
+        assert_eq!(db.counts()?["pending"], 0);
+        db.ack("out-0", Some(PHONE), true, Some(123))?;
+        db.ack("out-0", Some(PHONE), true, Some(124))?;
+        assert_eq!(db.counts()?["pending"], 1);
+        Ok(())
+    })
+    .await?;
+    let get = |path: &str| {
+        client
+            .get(format!("{url}/v1/{path}"))
+            .bearer_auth(TOKEN)
+            .send()
+    };
+    let rows = get("messages?q=HI").await?.json::<Value>().await?;
+    assert_eq!(rows["messages"][0]["timestamp"], 123);
+    assert_eq!(get("messages?limit=0").await?.status(), 400);
+    assert_eq!(get("chats?limit=101").await?.status(), 400);
+    assert_eq!(
+        get("chats?offset=1").await?.json::<Value>().await?["chats"],
+        json!([])
+    );
+    assert_eq!(
+        send("second", PHONE, "ambiguous")
+            .await?
+            .json::<Value>()
+            .await?["status"],
+        "unknown"
+    );
+    link.send_replace(Link::new("disconnected"));
+    assert_eq!(
+        send("once", PHONE, "hi").await?.json::<Value>().await?["status"],
+        "sent"
+    );
+    assert_eq!(
+        send("second", PHONE, "ambiguous")
+            .await?
+            .json::<Value>()
+            .await?["status"],
+        "unknown"
+    );
+    assert_eq!(fake.0.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_restart_negative_ack_and_owner_check() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let store = Store::open(&dir, Some("destination".into()))?;
+    store
+        .run(|db| {
+            db.bind("owner")?;
+            assert!(db.reserve("request", "fingerprint", PHONE, &fixture("id"))?);
+            Ok(())
+        })
+        .await?;
+    drop(store);
+    let db = Store::open(&dir, Some("destination".into()))?;
+    db.run(|db| {
+        assert!(db.bind("other").is_err());
+        assert_eq!(
+            db.lookup("request", "fingerprint")?.unwrap().unwrap()["status"],
+            "unknown"
+        );
+        db.ack("id", None, false, None)?;
+        assert_eq!(db.submitted("id", true)?, "rejected");
+        assert_eq!(db.messages(Some(PHONE), "", 10, 0)?["messages"], json!([]));
+        assert_eq!(db.counts()?["pending"], 1);
+        Ok(())
+    })
+    .await?;
+    drop(db);
+    let session = dir.join("session.db");
+    drop(whatsapp::device(&session).await?);
+    for path in [dir.join("headless.db"), session.clone()] {
+        let data = std::fs::read(&path)?;
+        assert!(data.len() >= 16 && !data.starts_with(b"SQLite format 3"));
+        assert!(
+            rusqlite::Connection::open(&path)?
+                .execute_batch("SELECT * FROM sqlite_master")
+                .is_err()
+        );
+    }
+    config::relink(&dir)?;
+    assert!(!session.exists());
+    assert!(dir.join("headless.db").exists());
+    std::fs::write(dir.join("archive.key"), config::random_id()?)?;
+    assert!(Store::open(&dir, None).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_and_removal_apply_to_both_chat_ids_and_outbox() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let db = Store::open(&dir, Some("dest".into()))?;
+    db.run(|db| {
+        db.record(fixture("1"), true)?;
+        db.set_lock(LID, true, 100)?;
+        db.alias(PHONE, LID)?;
+        db.set_lock(PHONE, false, 50)?;
+        assert_eq!(db.counts()?["pending"], 0);
+        for id in [PHONE, LID] {
+            assert_eq!(db.messages(Some(id), "", 10, 0)?["messages"], json!([]));
+            assert!(!db.reserve("key", "hash", id, &fixture("abc"))?);
+        }
+        db.set_lock(LID, false, 150)?;
+        db.record(fixture("2"), true)?;
+        db.delete_message(LID, "2", false, None)?;
+        db.record(fixture("2"), true)?;
+        assert_eq!(db.counts()?["pending"], 0);
+        assert_eq!(
+            db.messages(Some(LID), "", 10, 0)?["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        db.clear(PHONE, 60)?;
+        db.record(fixture("3"), true)?;
+        assert_eq!(db.messages(None, "", 10, 0)?["messages"], json!([]));
+        db.timer(LID, true, 80)?;
+        assert!(!db.reserve("temp", "hash", PHONE, &fixture("4"))?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn group_history_preserves_authors_skips_expiring_and_never_fans_out() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, Some("dest".into()))?
+        .run(|db| {
+            let mut chat = wa::Conversation::default();
+            chat.id = "1234@g.us".into();
+            for (index, sender) in [
+                PHONE,
+                "12025550124@s.whatsapp.net",
+                "12025550125@s.whatsapp.net",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut key = wa::MessageKey::default();
+                key.id = Some("shared-id".into());
+                let mut info = wa::WebMessageInfo::default();
+                info.key = MessageField::some(key);
+                info.message = MessageField::some(wa::Message::text("history"));
+                info.participant = Some((*sender).into());
+                info.message_timestamp = Some(1);
+                if index == 2 {
+                    info.ephemeral_duration = Some(60);
+                }
+                let mut entry = wa::HistorySyncMsg::default();
+                entry.message = MessageField::some(info);
+                chat.messages.push(entry);
+            }
+            ingest::history_chat(db, chat)?;
+            assert_eq!(
+                db.messages(None, "", 5, 0)?["messages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(db.counts()?["pending"], 0);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn webhook_signs_exact_bytes_retries_and_pins_backlog() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let (tx, mut rx) = mpsc::channel(2);
+    let url = listen(Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, body: String| {
+            let tx = tx.clone();
+            async move {
+                let first = tx.capacity() == 2;
+                tx.send((headers, body)).await.unwrap();
+                if first {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    ))
+    .await;
+    let hook = webhook::Webhook::new(&url, SECRET)?;
+    assert!(webhook::Webhook::new("http://example.org", SECRET).is_err());
+    let db = Store::open(&dir, Some(hook.destination()))?;
+    db.run(|db| {
+        db.record(fixture("1"), true)?;
+        db.record(fixture("1"), true)
+    })
+    .await?;
+    let (link, gate) = watch::channel(Link::new("syncing"));
+    assert!(!hook.step(&db, &gate).await?);
+    link.send_replace(connected(Arc::new(Fake(AtomicUsize::new(0)))));
+    assert!(hook.step(&db, &gate).await?);
+    drop(db);
+    let other = webhook::Webhook::new(&format!("{url}/new"), SECRET)?;
+    let db = Store::open(&dir, Some(other.destination()))?;
+    db.run(|db| {
+        assert_eq!(db.counts()?["inactive"], 1);
+        db.conn.execute("UPDATE outbox SET next_at=0", [])?;
+        Ok(())
+    })
+    .await?;
+    assert!(!other.step(&db, &gate).await?);
+    assert!(hook.step(&db, &gate).await?);
+    let mut previous = None;
+    for _ in 0..2 {
+        let (headers, body) = rx.recv().await.unwrap();
+        let value: Value = serde_json::from_str(&body)?;
+        assert_eq!(value["type"], "message.received");
+        assert_eq!(value["id"], headers["x-zapfast-event-id"].to_str()?);
+        let sig = hex::decode(
+            headers["x-zapfast-signature"]
+                .to_str()?
+                .strip_prefix("sha256=")
+                .unwrap(),
+        )?;
+        let input = format!("{}.{body}", headers["x-zapfast-timestamp"].to_str()?);
+        hmac::verify(
+            &hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes()),
+            input.as_bytes(),
+            &sig,
+        )
+        .unwrap();
+        if let Some(old) = previous {
+            assert_eq!(old, body)
+        }
+        previous = Some(body);
+    }
+    assert!(!hook.step(&db, &gate).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "contacts WhatsApp only to obtain a temporary pairing QR, never prints it"]
+async fn live_pairing_qr() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let store = Store::open(&dir, None)?;
+    let (link, mut rx) = watch::channel(Link::new("starting"));
+    let (stop, shutdown) = watch::channel(false);
+    let client = config::client(5)?;
+    let url = listen(api::router(
+        store.clone(),
+        rx.clone(),
+        TOKEN.into(),
+        Arc::new(Mutex::new(())),
+    ))
+    .await;
+    let path = dir.join("session.db");
+    let device = tokio::spawn(async move { whatsapp::run(&path, store, link, shutdown).await });
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
+        while rx.changed().await.is_ok() {
+            if rx.borrow().current_qr().is_some() {
+                let response = client
+                    .get(format!("{url}/v1/qr"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await
+                    .unwrap();
+                return response.status() == 200 && response.text().await.unwrap().contains("<svg");
+            }
+        }
+        false
+    })
+    .await;
+    stop.send_replace(true);
+    device.await??;
+    assert!(
+        matches!(result, Ok(true)),
+        "pairing did not reach a renderable QR"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_identity_keeps_other_chats_available() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, Some("dest".into()))?
+        .run(|db| {
+            db.alias(LID, PHONE)?;
+            db.record(fixture("one"), true)?;
+            db.alias("67890@lid", PHONE)?;
+            db.alias(LID, "12025550124@s.whatsapp.net")?;
+            db.record(fixture("two"), true)?;
+            assert_eq!(db.messages(None, "", 10, 0)?["messages"], json!([]));
+            assert_eq!(db.counts()?["pending"], 0);
+            let mut other = fixture("three");
+            other.chat = "1234@g.us".into();
+            db.record(other, true)?;
+            assert_eq!(db.messages(None, "", 10, 0)?["messages"][0]["id"], "three");
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn clear_uses_last_seen_message_and_delete_preserves_other_group_senders() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, Some("dest".into()))?
+        .run(|db| {
+            let group = "1234@g.us";
+            for sender in [PHONE, "12025550124@s.whatsapp.net"] {
+                let mut message = fixture("shared-id");
+                message.chat = group.into();
+                message.timestamp = 200;
+                message.sender = Some(sender.to_owned());
+                db.record(message, true)?;
+            }
+            db.clear(group, whatsapp::removal_point(Some(100), 300))?;
+            assert_eq!(db.counts()?["pending"], 2);
+            db.alias(PHONE, LID)?;
+            db.delete_message(group, "shared-id", false, Some(LID))?;
+            assert_eq!(db.counts()?["pending"], 1);
+            assert_eq!(
+                db.messages(Some(group), "", 10, 0)?["messages"][0]["sender"],
+                "12025550124@s.whatsapp.net"
+            );
+            assert_eq!(
+                whatsapp::removal_point(Some(1_700_000_000_000), 42),
+                1_700_000_000
+            );
+            assert_eq!(whatsapp::removal_point(None, 42), 42);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn live_projection_deduplicates_and_honors_revoke_and_alias() -> Result<()> {
+    use whatsapp_rust::types::{
+        events::InboundMessage,
+        message::{MessageInfo, MessageSource},
+    };
+    let (_tmp, dir) = profile();
+    Store::open(&dir, Some("dest".into()))?
+        .run(|db| {
+            let event = |id: &str, message: wa::Message| {
+                let info = MessageInfo {
+                    id: id.into(),
+                    source: MessageSource {
+                        chat: LID.parse().unwrap(),
+                        sender: LID.parse().unwrap(),
+                        sender_alt: Some(PHONE.parse().unwrap()),
+                        ..Default::default()
+                    },
+                    timestamp: whatsapp_rust::wacore::time::from_secs(100).unwrap(),
+                    ..Default::default()
+                };
+                InboundMessage::builder()
+                    .message(Arc::new(message))
+                    .info(Arc::new(info))
+                    .build()
+            };
+            let text = event("one", wa::Message::text("fixture"));
+            ingest::incoming(db, &text)?;
+            ingest::incoming(db, &text)?;
+            assert_eq!(db.counts()?["pending"], 1);
+            assert_eq!(
+                db.messages(Some(PHONE), "", 10, 0)?["messages"][0]["text"],
+                "fixture"
+            );
+            let mut revoke = wa::message::ProtocolMessage::default();
+            revoke.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+            revoke.key = MessageField::some(wa::MessageKey::default().with_id("one"));
+            let mut protocol = wa::Message::default();
+            protocol.protocol_message = MessageField::some(revoke);
+            ingest::incoming(db, &event("revoke", protocol))?;
+            ingest::incoming(db, &text)?;
+            assert_eq!(db.counts()?["pending"], 0);
+            assert_eq!(db.messages(Some(PHONE), "", 10, 0)?["messages"], json!([]));
+            Ok(())
+        })
+        .await
+}

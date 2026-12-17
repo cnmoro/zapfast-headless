@@ -1,0 +1,9 @@
+.env
+.env.*
+.zapfast-headless/
+*.db
+*.db-*
+*.key
+token
+*.svg
+__pycache__/

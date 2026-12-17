@@ -1,0 +1,37 @@
+[package]
+name = "zapfast-headless"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+getrandom = "0.4"
+hex = "0.4"
+http = "1"
+log = "0.4"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+ring = "0.17"
+rmcp = { version = "1", features = ["transport-io"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util", "signal"] }
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["client"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8d17998a49e08ffbc3d7ff24ba0df88819928572", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "aws-lc-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
