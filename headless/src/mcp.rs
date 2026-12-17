@@ -19,10 +19,17 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use std::{
+    io::Cursor,
+    pin::Pin,
     sync::{Arc, Once},
+    task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader, ReadBuf, Split, Stdin},
+    sync::Mutex,
+    task::JoinHandle,
+};
 
 const INBOX: &str = "zapfast://inbox";
 
@@ -330,6 +337,31 @@ impl ServerHandler for Server {
     }
 }
 
+// rmcp 1.8 can cancel read_until when a response or notification wins its
+// select, then clear the partial JSON on the next receive. Keep incomplete
+// lines in Split across polls and only pass complete frames to the transport.
+struct StdioFrames {
+    input: Split<BufReader<Stdin>>,
+    frame: Cursor<Vec<u8>>,
+}
+
+impl AsyncRead for StdioFrames {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.frame.position() as usize == self.frame.get_ref().len() {
+            let Some(mut frame) = ready!(Pin::new(&mut self.input).poll_next_segment(cx))? else {
+                return Poll::Ready(Ok(()));
+            };
+            frame.push(b'\n');
+            self.frame = Cursor::new(frame);
+        }
+        Pin::new(&mut self.frame).poll_read(cx, buf)
+    }
+}
+
 pub async fn run(allow_send: bool) -> Result<()> {
     let mut tool_router = Server::tool_router();
     if !allow_send {
@@ -343,8 +375,13 @@ pub async fn run(allow_send: bool) -> Result<()> {
         subscription: Default::default(),
         channel: Arc::new(Once::new()),
     };
+    let (input, output) = rmcp::transport::stdio();
+    let frames = StdioFrames {
+        input: BufReader::new(input).split(b'\n'),
+        frame: Cursor::default(),
+    };
     let service = server
-        .serve(rmcp::transport::stdio())
+        .serve((frames, output))
         .await
         .map_err(|_| anyhow::anyhow!("MCP initialization failed"))?;
     service.waiting().await?;

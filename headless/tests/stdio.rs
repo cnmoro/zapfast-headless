@@ -156,7 +156,16 @@ async fn incoming_alerts_are_content_free_and_message_waits_are_cancellable() {
         if let Some(id) = id {
             msg["id"] = json!(id);
         }
-        writeln!(stdin, "{msg}").unwrap();
+        // Leave a partial request in stdin while the initial notification
+        // is delivered, then finish the frame after receiving the alert.
+        if method == "notifications/initialized" {
+            writeln!(stdin, "{msg}").unwrap();
+            write!(stdin, "{{").unwrap();
+        } else if id == Some(2) {
+            writeln!(stdin, "{}", &msg.to_string()[1..]).unwrap();
+        } else {
+            writeln!(stdin, "{msg}").unwrap();
+        }
     };
     send(
         Some(1),
