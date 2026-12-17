@@ -89,7 +89,7 @@ async fn authentication_qr_expiry_and_privacy_barrier() -> Result<()> {
     let (_tmp, dir) = profile();
     let (url, link) = server(Store::open(&dir, None)?).await;
     let client = config::client(4)?;
-    for path in ["status", "qr", "messages", "chats"] {
+    for path in ["status", "qr", "messages", "chats", "events"] {
         let request = || client.get(format!("{url}/v1/{path}"));
         let result = request().send().await?;
         assert_eq!(result.status(), 401);
@@ -543,6 +543,179 @@ async fn live_projection_deduplicates_and_honors_revoke_and_alias() -> Result<()
             ingest::incoming(db, &text)?;
             assert_eq!(db.counts()?["pending"], 0);
             assert_eq!(db.messages(Some(PHONE), "", 10, 0)?["messages"], json!([]));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn monitor_waits_without_webhook_resumes_and_stops_on_disconnect() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let db = Store::open(&dir, None)?;
+    let (url, link) = server(db.clone()).await;
+    let client = config::client(4)?;
+    let get = |query: &str| client.get(format!("{url}/v1/{query}")).bearer_auth(TOKEN);
+    assert_eq!(get("events").send().await?.status(), 503);
+    link.send_replace(connected(Arc::new(Fake(AtomicUsize::new(0)))));
+    let status = get("status").send().await?.json::<Value>().await?;
+    assert_eq!(status["webhook"]["enabled"], false);
+    assert_eq!(status["monitoring"]["enabled"], true);
+    assert_eq!(status["monitoring"]["active"], true);
+    assert_eq!(status["monitoring"]["cursor"], 0);
+    for bad in ["timeout_seconds=31", "limit=0", "cursor=-1", "chat=invalid"] {
+        assert_eq!(get(&format!("events?{bad}")).send().await?.status(), 400);
+    }
+    assert_eq!(get("events?cursor=1").send().await?.status(), 409);
+    let wait = || tokio::spawn(get("events?cursor=0&chat=12025550123&limit=1").send());
+    let a = wait();
+    let b = wait();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    db.run(|db| {
+        let tx = db.conn.unchecked_transaction()?;
+        db.record(fixture("history"), false)?;
+        db.record(
+            Message {
+                from_me: true,
+                ..fixture("sent")
+            },
+            true,
+        )?;
+        db.record(
+            Message {
+                chat: "12025550124@s.whatsapp.net".into(),
+                ..fixture("other")
+            },
+            true,
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!a.is_finished() && !b.is_finished());
+    db.run(|db| {
+        let tx = db.conn.unchecked_transaction()?;
+        db.record(fixture("history"), true)?;
+        db.record(fixture("history"), true)?;
+        db.record(fixture("second"), true)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    for waiter in [a, b] {
+        let page = waiter.await??.json::<Value>().await?;
+        assert_eq!(page["messages"][0]["id"], "history");
+        assert_eq!(page["cursor"], 3);
+        assert_eq!(page["has_more"], true);
+    }
+    let poll = |params: &str| get(&format!("events?timeout_seconds=0&{params}")).send();
+    let page = poll("cursor=3").await?.json::<Value>().await?;
+    assert_eq!(page["messages"][0]["id"], "second");
+    assert_eq!(page["cursor"], 4);
+    assert_eq!(page["has_more"], false);
+    let all = poll("cursor=0&include_sent=true")
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(all["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        poll("cursor=4").await?.json::<Value>().await?["messages"],
+        json!([])
+    );
+    assert_eq!(
+        poll("limit=1").await?.json::<Value>().await?["messages"],
+        json!([])
+    );
+    let pending = tokio::spawn(get("events?cursor=4").send());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    link.send_replace(Link::new("syncing"));
+    assert_eq!(pending.await??.status(), 503);
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_cursor_migrates_and_survives_deletes_and_restart() -> Result<()> {
+    for version in [0, 1] {
+        let (_tmp, dir) = profile();
+        let key = config::db_key(&dir.join("archive.key"))?;
+        {
+            let conn = rusqlite::Connection::open(dir.join("headless.db"))?;
+            conn.pragma_update(None, "key", format!("x'{key}'"))?;
+            conn.execute_batch("CREATE TABLE messages(chat TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,from_me INTEGER NOT NULL,ts INTEGER NOT NULL,body TEXT NOT NULL,live INTEGER NOT NULL,PRIMARY KEY(chat,id,author,from_me));")?;
+            for i in 0..3 {
+                conn.execute(
+                    "INSERT INTO messages VALUES(?1,?2,'',0,50,?3,?4)",
+                    rusqlite::params![
+                        PHONE,
+                        i,
+                        serde_json::to_string(&fixture(&i.to_string()))?,
+                        i != 1
+                    ],
+                )?;
+            }
+            conn.pragma_update(None, "user_version", version)?;
+        }
+        Store::open(&dir, None)?
+            .run(|db| {
+                db.chat(PHONE, None, false)?;
+                let page = db.events(0, None, false, 20)?;
+                assert_eq!(page["cursor"], 3);
+                assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+                db.delete_message(PHONE, "2", false, None)?;
+                let tx = db.conn.unchecked_transaction()?;
+                db.record(fixture("rollback"), true)?;
+                tx.rollback()?;
+                Ok(())
+            })
+            .await?;
+        Store::open(&dir, None)?
+            .run(|db| {
+                assert_eq!(db.cursor()?, 3);
+                db.record(fixture("new"), true)?;
+                let page = db.events(3, None, false, 20)?;
+                assert_eq!(page["cursor"], 4);
+                assert_eq!(page["messages"][0]["id"], "new");
+                db.set_lock(PHONE, true, 100)?;
+                assert_eq!(db.events(0, None, true, 20)?["messages"], json!([]));
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_arrival_wins_over_history_when_merging_chat_and_group_author() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, None)?
+        .run(|db| {
+            db.record(fixture("private"), false)?;
+            db.record(
+                Message {
+                    chat: LID.into(),
+                    ..fixture("private")
+                },
+                true,
+            )?;
+            let group = Message {
+                chat: "12345@g.us".into(),
+                ..fixture("group")
+            };
+            db.record(group.clone(), false)?;
+            db.record(
+                Message {
+                    sender: Some(LID.into()),
+                    ..group.clone()
+                },
+                true,
+            )?;
+            db.alias(LID, PHONE)?;
+            db.record(fixture("private"), true)?;
+            db.record(group, true)?;
+            let page = db.events(0, None, false, 20)?;
+            assert_eq!(page["cursor"], 2);
+            assert_eq!(page["messages"][0]["chat"], PHONE);
+            assert_eq!(page["messages"][1]["id"], "group");
             Ok(())
         })
         .await

@@ -1,6 +1,3 @@
-PRAGMA temp_store=MEMORY;
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1),jid TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chats(
     id TEXT PRIMARY KEY, name TEXT, updated INTEGER NOT NULL DEFAULT 0,
@@ -9,11 +6,15 @@ CREATE TABLE IF NOT EXISTS chats(
 );
 CREATE TABLE IF NOT EXISTS messages(
     chat TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, from_me INTEGER NOT NULL,
-    ts INTEGER NOT NULL, body TEXT NOT NULL, live INTEGER NOT NULL,
+    ts INTEGER NOT NULL, body TEXT NOT NULL, arrival INTEGER NOT NULL,
     PRIMARY KEY(chat,id,author,from_me)
 );
 CREATE INDEX IF NOT EXISTS timeline ON messages(chat,ts);
 CREATE INDEX IF NOT EXISTS recent ON messages(ts);
+-- Zero means historical. Keep the high-water mark even when the newest message is deleted.
+CREATE UNIQUE INDEX IF NOT EXISTS arrivals ON messages(arrival) WHERE arrival>0;
+CREATE TABLE IF NOT EXISTS monitor(id INTEGER PRIMARY KEY CHECK(id=1),cursor INTEGER NOT NULL);
+INSERT OR IGNORE INTO monitor SELECT 1,coalesce(max(arrival),0) FROM messages WHERE arrival>0;
 CREATE TABLE IF NOT EXISTS sends(
     request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, id TEXT NOT NULL UNIQUE, status TEXT NOT NULL, pending TEXT
 );
@@ -31,4 +32,4 @@ CREATE TABLE IF NOT EXISTS removed(
 CREATE TABLE IF NOT EXISTS cleared(chat TEXT PRIMARY KEY, through INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS message_author ON messages(author);
 CREATE INDEX IF NOT EXISTS removed_author ON removed(author);
-PRAGMA user_version=1;
+PRAGMA user_version=2;

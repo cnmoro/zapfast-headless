@@ -60,10 +60,11 @@ zapfast_api messages --get --data-urlencode 'q=reunião' --data-urlencode 'limit
 
 | Método e rota | Resposta |
 |---|---|
-| `GET /v1/status` | `state`, `me`, `qr_available` e contadores de `webhook`. |
+| `GET /v1/status` | `state`, `me`, `qr_available`, estado e cursor de `monitoring` e contadores de `webhook`. |
 | `GET /v1/qr` | SVG em memória. Aceita `format=terminal`. Retorna 409 quando não há código válido. |
 | `GET /v1/chats` | `chats` com `chat`, `name` e `timestamp`. Filtro opcional `q`. |
 | `GET /v1/messages` | `messages` da conversa `chat` ou busca por `q`. É preciso informar pelo menos um dos dois. |
+| `GET /v1/events` | Aguarda mensagens novas. Aceita `chat`, `cursor`, `timeout_seconds`, `include_sent` e `limit`. |
 | `POST /v1/messages` | Envia texto. Exige JSON com `chat`, `text` e `request_id`. |
 
 Leituras de conteúdo e novos envios só funcionam em `connected`, após confirmar a identidade e sincronizar os bloqueios. `syncing` indica que essa verificação está pendente. O histórico pode continuar chegando depois. As listas vêm das mensagens mais recentes para as mais antigas, com `limit` de 1 a 100 (padrão 30) e `offset` a partir de 0. Timestamps em segundos Unix. A pesquisa usa correspondência literal e ignora diferenças de caixa em ASCII.
@@ -90,9 +91,26 @@ Aceita JIDs individuais `@s.whatsapp.net`, `@lid`, grupos `@g.us` e números com
 
 Para obter o último estado, repita o POST idêntico. Um ACK perdido pode deixar o resultado pendente. Evite gerar outra chave automaticamente. Um envio por vez. O serviço retorna 429 enquanto outro envio estiver em curso, 400 para parâmetros inválidos, 401 para falha de autenticação, 403 para conversa indisponível, 502 para falha ao resolver o destino e 503 enquanto a sessão não estiver pronta.
 
+## Monitoramento em tempo real
+
+O monitoramento local fica habilitado por padrão. `monitoring.active` indica que a sessão está pronta. O daemon guarda mensagens novas mesmo sem um agente aberto. `webhook.enabled` indica apenas se existe um destino HTTP configurado para receber os eventos.
+
+Na API, leia `monitoring.cursor` em `/v1/status` ao começar. No MCP, use `get_status` e depois `wait_for_messages`. Cada chamada aguarda até 20 segundos por padrão e retorna assim que há mensagens. Sem cursor, a espera começa no momento da consulta. Para ler desde o início do registro de eventos ao vivo, use `cursor=0`. Mensagens importadas do histórico ficam fora desse fluxo.
+
+```bash
+cursor="$(zapfast_api status | jq -r .monitoring.cursor)"
+zapfast_api "events?cursor=$cursor&timeout_seconds=20&limit=30"
+```
+
+Guarde o `cursor` da resposta depois de processar `messages`, em ordem de chegada. Passe esse valor na chamada seguinte, inclusive após uma resposta vazia. Quando `has_more` for verdadeiro, a próxima página já está disponível. Se houver erro de conexão ou 503, retome com o último cursor processado. Um 409 `cursor_ahead` indica um cursor incompatível com a base atual. Confira a conta e o perfil antes de definir uma nova posição.
+
+Cada consumidor deve manter um cursor por conta e filtro. O padrão inclui apenas recebidas. Use `include_sent=true` para incluir envios. O campo `chat` restringe a uma conversa, `limit` aceita 1 a 100 (padrão 30) e `timeout_seconds` aceita 0 a 30 (zero para consultar sem espera). Uma identidade do WhatsApp ainda sem associação com o número de telefone pode ficar de fora do filtro por número. Nesse caso, use o JID atual da conversa e confira `list_messages` quando a associação mudar. Mensagens excluídas ou ocultas saem também do monitoramento.
+
 ## MCP por stdio
 
-Inicie `serve` antes do cliente MCP. Cada cliente abre um subprocesso leve com `mcp`. O servidor expõe `get_status`, `list_chats` e `list_messages`. O QR fica reservado à CLI e à API. Para habilitar `send_text`, use explicitamente `mcp --allow-send` e configure confirmação de envio no cliente.
+Inicie `serve` antes do cliente MCP. Cada cliente abre um subprocesso leve com `mcp`. Por padrão, estão disponíveis `get_status`, `list_chats`, `list_messages`, `wait_for_messages` e `send_text`. A ferramenta `get_status` informa `send_enabled`. O QR fica reservado à CLI e à API.
+
+**Ao atualizar**, a configuração antiga com apenas `mcp` passa a permitir envio. Para expor apenas leitura e monitoramento, use `mcp --read-only`. A opção antiga `--allow-send` continua aceita. Reinicie o daemon e reconecte os clientes após atualizar o executável. A migração do banco é automática e exige esta versão ou superior para reabrir o arquivo.
 
 ```json
 {
@@ -110,10 +128,22 @@ Exemplo para `~/.codex/config.toml` com leitura e envio.
 ```toml
 [mcp_servers.zapfast]
 command = "/caminho/absoluto/zapfast/headless/target/release/zapfast-headless"
-args = ["mcp", "--allow-send"]
+args = ["mcp"]
 ```
 
 Use o mesmo diretório e porta do daemon. Se o cliente executar com outro usuário, forneça apenas o token e a porta via ambiente. Não compartilhe as chaves dos bancos. O modo de leitura restringe as ferramentas oferecidas pelo servidor MCP. Um agente que também tenha acesso ao shell e aos segredos do usuário pode usar a API diretamente.
+
+### Avisos para o agente
+
+Clientes que aceitam assinaturas podem ler e assinar `zapfast://inbox` com `resources/subscribe`. Ao receber `notifications/resources/updated`, consulte `wait_for_messages` com o último cursor processado. O aviso sinaliza atividade recebida sem incluir texto, nome ou telefone. Ao reconectar, retome do cursor salvo.
+
+O servidor também anuncia o canal experimental do [Claude Code](https://code.claude.com/docs/en/channels-reference). Para testar o canal local em uma sessão interativa, salve a configuração JSON acima com o caminho correto e execute o comando a seguir. A opção de desenvolvimento libera esse servidor local da lista de canais aprovados pelo cliente. Confira o executável antes de aceitar.
+
+```bash
+claude --mcp-config /caminho/zapfast-mcp.json --dangerously-load-development-channels server:zapfast
+```
+
+Os avisos sinalizam atividade na conta. O agente deve consultar apenas a conversa solicitada, com o próprio cursor salvo e `timeout_seconds=0`. Use o valor de `start_cursor` do aviso apenas se ainda não houver cursor. Em clientes sem avisos, peça ao agente para repetir `wait_for_messages` enquanto a tarefa estiver ativa. O cliente controla se uma notificação pode iniciar um turno. O daemon não gera respostas automáticas.
 
 ## Webhooks
 

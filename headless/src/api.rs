@@ -58,6 +58,21 @@ pub struct Messages {
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Events {
+    /// Last cursor returned by wait_for_messages or get_status.monitoring. Omit to start now.
+    pub cursor: Option<i64>,
+    /// Limit to one conversation by JID or international phone. Keep the same filter across waits.
+    pub chat: Option<String>,
+    /// Include outgoing messages, including sends from other linked devices. Default false.
+    pub include_sent: Option<bool>,
+    /// Max seconds to wait, from 0 (return immediately) to 30. Default 20.
+    pub timeout_seconds: Option<u32>,
+    /// 1 to 100, default 30.
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendText {
     /// Destination JID from list_chats or international phone with country code.
     pub chat: String,
@@ -96,6 +111,7 @@ pub fn router(
         .route("/v1/status", get(status))
         .route("/v1/qr", get(qr))
         .route("/v1/chats", get(chats))
+        .route("/v1/events", get(events))
         .route("/v1/messages", get(messages).post(send))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -126,10 +142,13 @@ async fn auth(State(expected): State<Arc<String>>, req: Request, next: Next) -> 
 }
 
 async fn status(State(app): State<App>) -> Reply {
-    let queue = app.db.run(|db| db.counts()).await?;
+    let (queue, cursor) = app.db.run(|db| Ok((db.counts()?, db.cursor()?))).await?;
     let link = app.link.borrow();
     Ok(Json(
-        json!({"state":link.state,"me":link.me,"qr_available":link.current_qr().is_some(),"webhook":queue}),
+        json!({"state":link.state,"me":link.me,"qr_available":link.current_qr().is_some(),
+               "monitoring":{"enabled":true,"active":link.sender.is_some(),"cursor":cursor,
+                             "tool":"wait_for_messages","endpoint":"/v1/events"},
+               "webhook":queue}),
     ))
 }
 
@@ -222,6 +241,69 @@ async fn messages(
             .run(move |db| db.messages(chat.as_deref(), &q, limit, offset))
             .await?,
     ))
+}
+
+async fn events(
+    State(mut app): State<App>,
+    params: Result<Query<Events>, QueryRejection>,
+) -> Reply {
+    let p = params.map_err(|_| INVALID)?.0;
+    let chat = p.chat.as_deref().map(normalize).transpose()?;
+    let timeout = p.timeout_seconds.unwrap_or(20);
+    let include_sent = p.include_sent.unwrap_or(false);
+    let (_, limit, _) = page(None, p.limit, None)?;
+    if timeout > 30 || p.cursor.is_some_and(|n| n < 0) {
+        return Err(INVALID);
+    }
+    let offline = || Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
+    if app.link.borrow_and_update().sender.is_none() {
+        return Err(offline());
+    }
+    // Never hold the archive lock while waiting. Bound storage delays independently
+    // so a busy import returns a retryable failure instead of losing the cursor.
+    let duration = Duration::from_secs(timeout.into());
+    let wait = poll_events(&app.db, p.cursor, chat, include_sent, limit, duration);
+    tokio::select! {
+        biased;
+        _ = app.link.changed() => Err(offline()),
+        _ = tokio::time::sleep(duration + Duration::from_secs(5)) =>
+            Err(Error(StatusCode::SERVICE_UNAVAILABLE, "archive_busy")),
+        result = wait => if app.link.has_changed().unwrap_or(true) { Err(offline()) } else { result },
+    }
+}
+
+async fn poll_events(
+    db: &Store,
+    cursor: Option<i64>,
+    chat: Option<String>,
+    include_sent: bool,
+    limit: u32,
+    duration: Duration,
+) -> Reply {
+    let deadline = tokio::time::Instant::now() + duration;
+    // Subscribe before reading the high-water mark so arrivals cannot fall in a gap.
+    let mut arrivals = db.subscribe();
+    let current = db.run(|db| db.cursor()).await?;
+    let mut after = cursor.unwrap_or(current);
+    if after > current {
+        return Err(Error(StatusCode::CONFLICT, "cursor_ahead"));
+    }
+    loop {
+        let filter = chat.clone();
+        let batch = db
+            .run(move |db| db.events(after, filter.as_deref(), include_sent, limit))
+            .await?;
+        if batch["messages"].as_array().is_some_and(|m| !m.is_empty())
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(Json(batch));
+        }
+        after = batch["cursor"].as_i64().ok_or(INVALID)?;
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(Json(batch)),
+            _ = arrivals.changed() => (),
+        }
+    }
 }
 
 async fn send(State(app): State<App>, input: Result<Json<SendText>, JsonRejection>) -> Reply {

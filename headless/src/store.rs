@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -29,10 +30,14 @@ pub struct Message {
 }
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Database>>);
+pub struct Store {
+    db: Arc<Mutex<Database>>,
+    arrivals: watch::Receiver<()>,
+}
 pub struct Database {
     pub conn: Connection,
     destination: Option<String>,
+    arrivals: watch::Sender<()>,
 }
 
 impl Store {
@@ -43,16 +48,48 @@ impl Store {
         let cipher: String = conn.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!cipher.is_empty(), "SQLCipher required");
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(matches!(version, 0 | 1), "unsupported database version");
-        conn.execute_batch(include_str!("schema.sql"))?;
-        Ok(Self(Arc::new(Mutex::new(Database { conn, destination }))))
+        ensure!(matches!(version, 0..=2), "unsupported database version");
+        conn.execute_batch(
+            "PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        // v1 initialization wasn't atomic. A partially created v1 file can still report v0.
+        if version < 2
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='live')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            tx.execute_batch(
+                "ALTER TABLE messages RENAME COLUMN live TO arrival;
+                              UPDATE messages SET arrival=rowid WHERE arrival>0;",
+            )?;
+        }
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.commit()?;
+        let (sender, arrivals) = watch::channel(());
+        Ok(Self {
+            db: Arc::new(Mutex::new(Database {
+                conn,
+                destination,
+                arrivals: sender,
+            })),
+            arrivals,
+        })
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        let mut rx = self.arrivals.clone();
+        rx.mark_unchanged();
+        rx
     }
 
     pub async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = self.0.clone();
+        let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = db
                 .lock()
@@ -128,6 +165,15 @@ impl Database {
              updated=max(chats.updated,excluded.updated),locked=max(chats.locked,excluded.locked),
              lock_time=max(chats.lock_time,excluded.lock_time),temporary=max(chats.temporary,excluded.temporary),
              timer_time=max(chats.timer_time,excluded.timer_time),ambiguous=max(chats.ambiguous,excluded.ambiguous)",pair)?;
+        // Keep the earliest live arrival when the same message is already under both
+        // identities. An imported history copy must never hide a live one.
+        self.conn.execute(
+            "DELETE FROM messages AS pn WHERE pn.chat=?2 AND EXISTS(
+             SELECT 1 FROM messages AS lid WHERE lid.chat=?1 AND lid.id=pn.id
+             AND lid.author=pn.author AND lid.from_me=pn.from_me AND lid.arrival>0
+             AND (pn.arrival=0 OR lid.arrival<pn.arrival))",
+            pair,
+        )?;
         self.conn.execute(
             "UPDATE OR IGNORE messages SET chat=?2,body=json_set(body,'$.chat',?2) WHERE chat=?1",
             pair,
@@ -146,6 +192,13 @@ impl Database {
         self.conn.execute("DELETE FROM chats WHERE id=?", [lid])?;
         // Match group tombstones across phone and privacy IDs. Leave the
         // protocol sender in the JSON body exactly as WhatsApp presented it.
+        self.conn.execute(
+            "DELETE FROM messages AS pn WHERE pn.author=?2 AND EXISTS(
+             SELECT 1 FROM messages AS lid WHERE lid.author=?1 AND lid.id=pn.id
+             AND lid.chat=pn.chat AND lid.from_me=pn.from_me AND lid.arrival>0
+             AND (pn.arrival=0 OR lid.arrival<pn.arrival))",
+            pair,
+        )?;
         self.conn.execute(
             "UPDATE OR IGNORE messages SET author=?2 WHERE author=?1",
             pair,
@@ -296,9 +349,10 @@ impl Database {
             params![message.chat, message.timestamp],
         )?;
         let added = self.conn.execute(
-            "INSERT INTO messages(chat,id,from_me,ts,body,live,author)
-            VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(chat,id,author,from_me) DO UPDATE
-            SET live=1,body=?5,ts=?4 WHERE live=0 AND ?6",
+            "INSERT INTO messages(chat,id,from_me,ts,body,arrival,author)
+            VALUES (?1,?2,?3,?4,?5,CASE WHEN ?6 THEN (SELECT cursor+1 FROM monitor) ELSE 0 END,?7)
+            ON CONFLICT(chat,id,author,from_me) DO UPDATE
+            SET arrival=excluded.arrival,body=?5,ts=?4 WHERE arrival=0 AND ?6",
             params![
                 message.chat,
                 message.id,
@@ -310,12 +364,16 @@ impl Database {
             ],
         )?;
         if live && added == 1 {
+            self.conn
+                .execute("UPDATE monitor SET cursor=cursor+1", [])?;
             let kind = if message.from_me {
                 "message.sent"
             } else {
                 "message.received"
             };
             self.event(kind, Some(&message.chat), json!(message))?;
+            // Readers re-query under the same database mutex after commit or rollback.
+            self.arrivals.send_replace(());
         }
         Ok(())
     }
@@ -377,6 +435,39 @@ impl Database {
             .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"messages":rows}))
+    }
+
+    pub fn cursor(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT cursor FROM monitor", [], |r| r.get(0))?)
+    }
+
+    pub fn events(
+        &self,
+        after: i64,
+        chat: Option<&str>,
+        include_sent: bool,
+        limit: u32,
+    ) -> Result<Value> {
+        let chat = chat.map(|id| self.canonical(id)).transpose()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT m.arrival,m.body FROM messages m JOIN chats c ON c.id=m.chat
+             WHERE m.arrival>0 AND m.arrival>?1 AND (?2 IS NULL OR m.chat=?2)
+             AND (?3 OR NOT m.from_me) AND NOT c.locked AND NOT c.temporary AND NOT c.ambiguous
+             ORDER BY m.arrival LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![after, chat, include_sent, limit + 1])?;
+        let mut messages = vec![];
+        let mut cursor = after;
+        while let Some(row) = rows.next()? {
+            if messages.len() == limit as usize {
+                return Ok(json!({"messages":messages,"cursor":cursor,"has_more":true}));
+            }
+            cursor = row.get(0)?;
+            messages.push(serde_json::from_str::<Value>(&row.get::<_, String>(1)?)?);
+        }
+        Ok(json!({"messages":messages,"cursor":self.cursor()?,"has_more":false}))
     }
 
     pub fn lookup(&self, key: &str, digest: &str) -> Result<Option<Option<Value>>> {

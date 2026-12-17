@@ -119,9 +119,9 @@ async fn main() -> Result<()> {
         ["relink"] => config::relink(&config::data_dir()?),
         ["serve"] => serve().await,
         ["qr"] => qr().await,
-        ["mcp"] => mcp::run(false).await,
-        ["mcp", "--allow-send"] => mcp::run(true).await,
-        _ => bail!("usage: zapfast-headless init | serve | qr | relink | mcp [--allow-send]"),
+        ["mcp"] | ["mcp", "--allow-send"] => mcp::run(true).await,
+        ["mcp", "--read-only"] => mcp::run(false).await,
+        _ => bail!("usage: zapfast-headless init | serve | qr | relink | mcp [--read-only]"),
     }
 }
 
