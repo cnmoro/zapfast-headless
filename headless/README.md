@@ -2,6 +2,8 @@
 
 Um processo mantém um aparelho vinculado ao WhatsApp. O servidor HTTP, os clientes MCP por stdio e o entregador de webhooks usam a mesma sessão. Funciona sem janela, servidor gráfico ou chaveiro do desktop.
 
+O aparelho vinculado confirma a entrega das mensagens recebidas mesmo com o aplicativo do telefone fechado. A confirmação de entrega corresponde ao segundo tique cinza. O serviço mantém a presença manual e não envia confirmações de leitura ao consultar a API ou o MCP.
+
 Esta é uma extensão independente do fork. Reutiliza diretamente o [transporte](../src/transport.rs) e o [monitor de conexão](../src/backend/worker/link_watch.rs) do ZapFast. O adaptador em [whatsapp.rs](src/whatsapp.rs) usa a mesma revisão de `whatsapp-rust` do desktop. A camada tem armazenamento, projeção de eventos e ciclo de vida próprios. Mudanças internas no Worker do desktop, inclusive correções de interpretação das mensagens, precisam de avaliação separada.
 
 Este cliente usa um protocolo não oficial. Há risco de restrição da conta. Use uma conta de teste e envie mensagens apenas com autorização. Trate conteúdo de chats, nomes e legendas como dados não confiáveis.

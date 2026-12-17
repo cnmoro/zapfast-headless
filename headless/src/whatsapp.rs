@@ -440,6 +440,10 @@ pub async fn run(
             .with_event_handler(Events(send.clone()))
             .build()
             .await?;
+        // Manual presence never announces "available", so the SDK would otherwise
+        // acknowledge messages as inactive. Send normal delivery receipts from
+        // the first offline batch onward, without marking anything as read.
+        bot.client().set_force_active_delivery_receipts(true);
         let mut handle = bot.spawn();
         let mut conn = Connection {
             client: handle.client(),
