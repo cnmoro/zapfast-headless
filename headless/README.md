@@ -2,6 +2,8 @@
 
 Um processo mantém um aparelho vinculado ao WhatsApp. O servidor HTTP, os clientes MCP por stdio e o entregador de webhooks usam a mesma sessão. Funciona sem janela, servidor gráfico ou chaveiro do desktop.
 
+Para criar um chatbot, consulte o [exemplo executável em Python](examples/chatbot.py), o [guia de integração](#chatbot-via-http) e o [contrato OpenAPI 3.1](openapi.json). O bot precisa apenas da API HTTP.
+
 O aparelho vinculado confirma a entrega das mensagens recebidas mesmo com o aplicativo do telefone fechado. A confirmação de entrega corresponde ao segundo tique cinza. O serviço mantém a presença manual e não envia confirmações de leitura ao consultar a API ou o MCP.
 
 Esta é uma extensão independente do fork. Reutiliza diretamente o [transporte](../src/transport.rs) e o [monitor de conexão](../src/backend/worker/link_watch.rs) do ZapFast. O adaptador em [whatsapp.rs](src/whatsapp.rs) usa a mesma revisão de `whatsapp-rust` do desktop. A camada tem armazenamento, projeção de eventos e ciclo de vida próprios. Mudanças internas no Worker do desktop, inclusive correções de interpretação das mensagens, precisam de avaliação separada.
@@ -45,6 +47,8 @@ O servidor exige o token em todas as rotas, bloqueia requisições de navegador 
 
 ## API HTTP
 
+O endereço padrão é `http://127.0.0.1:8787/v1`. Envie `Authorization: Bearer <token>` em toda requisição. A especificação [openapi.json](openapi.json) também está disponível em `GET /v1/openapi.json`. Ao importar o arquivo em um cliente HTTP, configure a origem do servidor com a porta do daemon, sem duplicar `/v1`.
+
 Os exemplos usam uma função para enviar o token por entrada padrão ao curl. Quando configurar `ZAPFAST_TOKEN`, use o mesmo ambiente do servidor.
 
 ```bash
@@ -62,13 +66,15 @@ zapfast_api messages --get --data-urlencode 'q=reunião' --data-urlencode 'limit
 
 | Método e rota | Resposta |
 |---|---|
-| `GET /v1/status` | `state`, `me`, `qr_available`, estado e cursor de `monitoring` e contadores de `webhook`. |
+| `GET /v1/openapi.json` | Contrato da API e dos eventos enviados por webhook. |
+| `GET /v1/status` | `state`, `me`, `qr_available`, `send_enabled`, caminho `openapi`, estado e cursor de `monitoring` e contadores de `webhook`. |
 | `GET /v1/qr` | SVG em memória. Aceita `format=terminal`. Retorna 409 quando não há código válido. |
 | `GET /v1/chats` | `chats` com `chat`, `name` e `timestamp`. Filtro opcional `q`. |
 | `GET /v1/messages` | `messages` da conversa `chat` ou busca por `q`. É preciso informar pelo menos um dos dois. |
 | `GET /v1/images` | Imagem em bytes. Exige `chat` e `id` da mensagem. Aceita `sender` e `from_me` para distinguir autores e direções. |
 | `GET /v1/events` | Aguarda mensagens novas. Aceita `chat`, `cursor`, `timeout_seconds`, `include_sent` e `limit`. |
 | `POST /v1/messages` | Envia texto. Exige JSON com `chat`, `text` e `request_id`. |
+| `GET /v1/sends` | Consulta `id` e `status` de um envio por `request_id`, inclusive durante uma desconexão. |
 
 Leituras de conteúdo e novos envios só funcionam em `connected`, após confirmar a identidade e sincronizar os bloqueios. `syncing` indica que essa verificação está pendente. O histórico pode continuar chegando depois. As listas vêm das mensagens mais recentes para as mais antigas. Sem `limit`, a resposta inclui todos os resultados. Para arquivos grandes, use `limit` positivo e `offset` a partir de 0 para controlar o uso de memória. Timestamps em segundos Unix. A pesquisa usa correspondência literal e ignora diferenças de caixa em ASCII.
 
@@ -94,7 +100,34 @@ Em `list_messages` e `wait_for_messages`, um telefone com DDI também é consult
 | `rejected` | O servidor recusou a mensagem. |
 | `unknown` | Resultado incerto, inclusive após falha ou interrupção. Pode ter sido enviado. |
 
-Para obter o último estado, repita o POST idêntico. Um ACK perdido pode deixar o resultado pendente. Evite gerar outra chave automaticamente. Envios com chaves diferentes podem ocorrer em paralelo. O serviço retorna 400 para parâmetros inválidos, 401 para falha de autenticação, 403 para conversa indisponível, 502 para falha ao resolver o destino e 503 enquanto a sessão não estiver pronta.
+Para obter o último estado sem transmitir uma mensagem, consulte a reserva.
+
+```bash
+zapfast_api sends --get --data-urlencode "request_id=$REQUEST_ID"
+```
+
+Um 404 `send_not_found` indica que ainda não há reserva para essa chave. Um pedido em andamento pode estar resolvendo o destino. Se precisar repetir o POST, preserve o mesmo corpo. Um ACK perdido pode deixar o resultado pendente. Evite gerar outra chave automaticamente. Envios com chaves diferentes podem ocorrer em paralelo. O serviço retorna 400 para parâmetros inválidos, 401 para falha de autenticação, 403 para conversa indisponível, 502 para falha ao resolver o destino e 503 enquanto a sessão não estiver pronta.
+
+## Chatbot via HTTP
+
+O [bot de exemplo](examples/chatbot.py) usa Python 3.11+ e a biblioteca padrão. **Ao executar o exemplo você ativa respostas reais em conversas individuais e grupos.** Ele responde `pong` a `/ping` e informa formato e tamanho quando recebe uma foto com a legenda `/foto`. Ignora comandos enviados pela própria conta. Personalize `is_command` e `ZapFast.respond` para o seu bot.
+
+Com `serve` em execução, abra outro terminal na pasta `headless` e use o mesmo `ZAPFAST_DIR` e `ZAPFAST_PORT`. Escolha um modo por instância.
+
+| Comando | Funcionamento |
+|---|---|
+| `python3 examples/chatbot.py poll` | Na primeira execução, começa no cursor atual. Aguarda novas mensagens em `GET /v1/events` sem prazo nem configuração de webhook. Retoma a posição após reiniciar. |
+| `python3 examples/chatbot.py webhook` | Recebe eventos em `http://127.0.0.1:9000/events`. Configure o [webhook](#webhooks) no daemon e passe o mesmo `ZAPFAST_WEBHOOK_SECRET` ao bot. Use `--port` se alterar a porta do receptor. |
+
+O bot grava em `$ZAPFAST_DIR/chatbot.db` apenas o cursor, as posições pendentes e o estado das tentativas. Se só tiver acesso ao token, forneça um caminho local gravável com `--state /caminho/bot.db`. Use um arquivo por conta e bot. Se criar vários bots na mesma conta, dê a cada um um prefixo próprio de `request_id` no código.
+
+Para implementar seu próprio consumidor, siga o fluxo abaixo.
+
+1. Consulte `GET /v1/status`. O campo `send_enabled` indica a permissão de envio. Aguarde `state=connected` para enviar e consultar conteúdo.
+2. Leia `messages` de `GET /v1/events` ou `data` de um webhook assinado `message.received`. Ignore `from_me=true`. O campo `chat` identifica a conversa de destino. Em grupos, `sender` identifica o participante.
+3. Persista as tarefas antes de avançar o cursor ou devolver HTTP 2xx. Cada mensagem ao vivo recebe um `event_cursor` na base da conta, compartilhado por histórico, eventos e novos webhooks. Importações antigas podem não ter esse campo. Os webhooks enfileirados antes desta atualização preservam o corpo original e o exemplo avisa quando ignora um evento sem cursor.
+4. Antes de responder, o exemplo relê a mensagem em `/v1/events` com `cursor=event_cursor-1`, `limit=1` e `timeout_seconds=0`. Se a posição retornada for outra, a mensagem original está indisponível. Para fotos, aplique `image.arguments` como parâmetros de `GET /v1/images`. O exemplo recoloca falhas transitórias e HTTP 202 na fila.
+5. Envie a resposta por `POST /v1/messages`, usando a conversa original e um `request_id` estável por resposta. O exemplo usa o prefixo do bot e o `event_cursor`. Consulte `GET /v1/sends` após falhas de conexão. Se o seu bot gerar várias respostas para a mesma mensagem, inclua também o índice da resposta na chave.
 
 ## Monitoramento em tempo real
 
@@ -127,7 +160,7 @@ if (mensagem?.image) {
 }
 ```
 
-A API aceita os mesmos parâmetros na rota autenticada `GET /v1/images`. Em caso de sucesso, devolve HTTP 200 com `Content-Type` da imagem (JPEG, PNG, WebP ou GIF). A rota atende fotos, figurinhas e documentos identificados como imagem. Nos webhooks, use os campos da mensagem em `data` para buscar a imagem. Listas, eventos e webhooks omitem o arquivo, a chave de mídia e o endereço de download.
+Na API, `image.method` é `GET` e `image.endpoint` é `/v1/images`. Use esses parâmetros na origem configurada do ZapFast. Ao serializar `image.arguments` como query string, escreva booleanos como `true` ou `false`. Em caso de sucesso, o servidor devolve HTTP 200 com `Content-Type` da imagem (JPEG, PNG, WebP ou GIF). A rota atende fotos, figurinhas e documentos identificados como imagem. Nos webhooks, a mesma referência fica em `data.image`. Listas, eventos e webhooks omitem os bytes, a chave de mídia e o endereço do arquivo no WhatsApp.
 
 Na primeira consulta, o serviço baixa e verifica o arquivo e o guarda no banco local criptografado junto da mensagem. A exclusão sincronizada da mensagem remove também a cópia em cache. Conversas trancadas ou temporárias conhecidas e mídias de visualização única ficam indisponíveis.
 
@@ -198,6 +231,7 @@ O corpo JSON tem `id`, `type`, `timestamp` e `data`. O evento `session.status` c
     "id": "id-da-mensagem",
     "sender": "12025550123@s.whatsapp.net",
     "from_me": false,
+    "event_cursor": 42,
     "timestamp": 1800000000,
     "kind": "text",
     "text": "Olá"

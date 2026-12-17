@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS outbox(
 );
 CREATE INDEX IF NOT EXISTS queued_chat ON outbox(chat);
 CREATE INDEX IF NOT EXISTS due ON outbox(destination,next_at);
+-- Alias merges can discard one of two live copies. Retire its webhook too.
+CREATE TRIGGER IF NOT EXISTS retire_message_event AFTER DELETE ON messages
+WHEN OLD.arrival > 0 BEGIN
+    DELETE FROM outbox WHERE chat = OLD.chat AND json_extract(body,'$.data.event_cursor') = OLD.arrival;
+END;
 CREATE TABLE IF NOT EXISTS aliases(lid TEXT PRIMARY KEY, phone TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS removed(
     chat TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, from_me INTEGER NOT NULL,

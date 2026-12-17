@@ -36,10 +36,12 @@ pub enum Origin {
     Recovery,
 }
 
-// Enrich reads only. Older rows can request their missing photo from the
-// phone. Documents qualify only when we have identified an image attachment.
-fn listed_message(body: &str, has_image_ref: bool) -> Result<Value> {
-    let mut message: Value = serde_json::from_str(body)?;
+// Use the same public fields in history, live reads and signed webhooks.
+// Older photos and stickers can request missing metadata from the phone.
+fn public_message(mut message: Value, has_image_ref: bool, arrival: i64) -> Value {
+    if arrival > 0 {
+        message["event_cursor"] = json!(arrival);
+    }
     if has_image_ref || matches!(message["kind"].as_str(), Some("image" | "sticker")) {
         let mut arguments = json!({
             "chat": message["chat"], "id": message["id"], "from_me": message["from_me"],
@@ -47,9 +49,11 @@ fn listed_message(body: &str, has_image_ref: bool) -> Result<Value> {
         if let Some(sender) = message["sender"].as_str().filter(|s| valid_chat(s)) {
             arguments["sender"] = json!(sender);
         }
-        message["image"] = json!({"tool":"get_image", "arguments":arguments});
+        message["image"] = json!({
+            "method":"GET", "endpoint":"/v1/images", "tool":"get_image", "arguments":arguments
+        });
     }
-    Ok(message)
+    message
 }
 
 #[derive(Clone)]
@@ -439,14 +443,23 @@ impl Database {
             ],
         )?;
         if live && added == 1 {
-            self.conn
-                .execute("UPDATE monitor SET cursor=cursor+1", [])?;
+            let arrival = self.conn.query_row(
+                "UPDATE monitor SET cursor=cursor+1 RETURNING cursor",
+                [],
+                |row| row.get(0),
+            )?;
             let kind = if message.from_me {
                 "message.sent"
             } else {
                 "message.received"
             };
-            self.event(kind, Some(&message.chat), json!(message))?;
+            if self.destination.is_some() {
+                self.event(
+                    kind,
+                    Some(&message.chat),
+                    public_message(json!(message), image.is_some(), arrival),
+                )?;
+            }
             // Readers re-query under the same database mutex after commit or rollback.
             self.arrivals.send_replace(());
         }
@@ -497,7 +510,7 @@ impl Database {
             "?1 IS NULL"
         };
         let sql = format!(
-            "SELECT body,image_ref IS NOT NULL FROM messages m JOIN chats c ON m.chat=c.id
+            "SELECT body,image_ref IS NOT NULL,arrival FROM messages m JOIN chats c ON m.chat=c.id
             WHERE NOT c.locked AND NOT c.temporary AND NOT c.ambiguous AND {condition}
             AND (?2='' OR instr(lower(json_extract(body,'$.text')),lower(?2)))
             ORDER BY ts DESC, m.rowid DESC LIMIT ?3 OFFSET ?4"
@@ -506,7 +519,11 @@ impl Database {
         let mut rows = stmt.query(params![chat, q, limit, offset])?;
         let mut messages = vec![];
         while let Some(row) = rows.next()? {
-            messages.push(listed_message(&row.get::<_, String>(0)?, row.get(1)?)?);
+            messages.push(public_message(
+                serde_json::from_str(&row.get::<_, String>(0)?)?,
+                row.get(1)?,
+                row.get(2)?,
+            ));
         }
         Ok(json!({"messages":messages}))
     }
@@ -548,9 +565,24 @@ impl Database {
                 return Ok(json!({"messages":messages,"cursor":cursor,"has_more":true}));
             }
             cursor = row.get(0)?;
-            messages.push(listed_message(&row.get::<_, String>(1)?, row.get(2)?)?);
+            messages.push(public_message(
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+                row.get(2)?,
+                cursor,
+            ));
         }
         Ok(json!({"messages":messages,"cursor":self.cursor()?,"has_more":false}))
+    }
+
+    pub fn send_status(&self, key: &str) -> Result<Option<Value>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,status FROM sends WHERE request_id=?",
+                [key],
+                |row| Ok(json!({"id": row.get::<_,String>(0)?, "status":row.get::<_,String>(1)?})),
+            )
+            .optional()?)
     }
 
     pub fn lookup(&self, key: &str, digest: &str) -> Result<Option<Option<Value>>> {

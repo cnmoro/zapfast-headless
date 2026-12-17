@@ -127,11 +127,13 @@ pub fn router(
     sends: Arc<RwLock<()>>,
 ) -> Router {
     Router::new()
+        .route("/v1/openapi.json", get(openapi))
         .route("/v1/status", get(status))
         .route("/v1/qr", get(qr))
         .route("/v1/chats", get(chats))
         .route("/v1/events", get(events))
         .route("/v1/images", get(image))
+        .route("/v1/sends", get(send_status))
         .route("/v1/messages", get(messages).post(send))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
@@ -166,11 +168,19 @@ async fn auth(State(expected): State<Arc<String>>, req: Request, next: Next) -> 
     response
 }
 
+async fn openapi() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        include_str!("../openapi.json"),
+    )
+}
+
 async fn status(State(app): State<App>) -> Reply {
     let (queue, cursor) = app.db.run(|db| Ok((db.counts()?, db.cursor()?))).await?;
     let link = app.link.borrow();
     Ok(Json(
         json!({"state":link.state,"me":link.me,"qr_available":link.current_qr().is_some(),
+               "send_enabled":true,"openapi":"/v1/openapi.json",
                "monitoring":{"enabled":true,"active":link.sender.is_some(),"cursor":cursor,
                              "tool":"wait_for_messages","endpoint":"/v1/events"},
                "webhook":queue}),
@@ -539,6 +549,28 @@ async fn poll_events(
             let _ = arrivals.changed().await;
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendStatus {
+    request_id: String,
+}
+
+async fn send_status(
+    State(app): State<App>,
+    params: Result<Query<SendStatus>, QueryRejection>,
+) -> Reply {
+    let key = params.map_err(|_| INVALID)?.0.request_id;
+    if key.trim().is_empty() || key.contains('\0') {
+        return Err(INVALID);
+    }
+    // The reservation survives disconnects. Looking it up never queues a send.
+    app.db
+        .run(move |db| db.send_status(&key))
+        .await?
+        .map(Json)
+        .ok_or(Error(StatusCode::NOT_FOUND, "send_not_found"))
 }
 
 async fn send(State(mut app): State<App>, input: Result<Json<SendText>, JsonRejection>) -> Reply {

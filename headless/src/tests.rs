@@ -89,7 +89,16 @@ async fn authentication_qr_expiry_and_privacy_barrier() -> Result<()> {
     let (_tmp, dir) = profile();
     let (url, link) = server(Store::open(&dir, None)?).await;
     let client = config::client(4)?;
-    for path in ["status", "qr", "messages", "chats", "events", "images"] {
+    for path in [
+        "status",
+        "qr",
+        "messages",
+        "chats",
+        "events",
+        "images",
+        "sends",
+        "openapi.json",
+    ] {
         let request = || client.get(format!("{url}/v1/{path}"));
         let result = request().send().await?;
         assert_eq!(result.status(), 401);
@@ -105,6 +114,20 @@ async fn authentication_qr_expiry_and_privacy_barrier() -> Result<()> {
         );
     }
     let get = |path: &str| client.get(format!("{url}/v1/{path}")).bearer_auth(TOKEN);
+    let spec = get("openapi.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(
+        spec["paths"]["/v1/sends"]["get"]["operationId"],
+        "getSendStatus"
+    );
+    let state = get("status").send().await?.json::<Value>().await?;
+    assert_eq!(state["send_enabled"], true);
+    assert_eq!(state["openapi"], "/v1/openapi.json");
     assert_eq!(get("chats").send().await?.status(), 503);
     assert_eq!(get("messages?q=test").send().await?.status(), 503);
     let mut pairing = Link::new("pairing");
@@ -180,6 +203,9 @@ async fn authenticated_send_replay_ack_and_search() -> Result<()> {
             .send()
     };
     let rows = get("messages?q=HI").await?.json::<Value>().await?;
+    assert_eq!(get("sends").await?.status(), 400);
+    assert_eq!(get("sends?request_id=").await?.status(), 400);
+    assert_eq!(get("sends?request_id=missing").await?.status(), 404);
     assert_eq!(rows["messages"][0]["timestamp"], 123);
     assert_eq!(get("messages?limit=0").await?.status(), 400);
     assert_eq!(get("chats?limit=101").await?.status(), 200);
@@ -195,6 +221,17 @@ async fn authenticated_send_replay_ack_and_search() -> Result<()> {
         "unknown"
     );
     link.send_replace(Link::new("disconnected"));
+    assert_eq!(
+        get("sends?request_id=once").await?.json::<Value>().await?,
+        json!({"id":"out-0","status":"sent"})
+    );
+    assert_eq!(
+        get("sends?request_id=second")
+            .await?
+            .json::<Value>()
+            .await?["status"],
+        "unknown"
+    );
     assert_eq!(
         send("once", PHONE, "hi").await?.json::<Value>().await?["status"],
         "sent"
@@ -693,6 +730,53 @@ async fn event_cursor_migrates_and_survives_deletes_and_restart() -> Result<()> 
             .await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn merging_live_aliases_retires_only_superseded_webhooks() -> Result<()> {
+    let (_tmp, dir) = profile();
+    Store::open(&dir, Some("dest".into()))?
+        .run(|db| {
+            for jid in [LID, PHONE] {
+                db.record(
+                    Message {
+                        chat: jid.into(),
+                        ..fixture("private")
+                    },
+                    true,
+                )?;
+            }
+            for sender in [PHONE, LID, "12025550124@s.whatsapp.net"] {
+                db.record(
+                    Message {
+                        chat: "1234@g.us".into(),
+                        sender: Some(sender.into()),
+                        ..fixture("group")
+                    },
+                    true,
+                )?;
+            }
+            assert_eq!(db.counts()?["pending"], 5);
+            db.alias(LID, PHONE)?;
+            let jobs = db
+                .conn
+                .prepare(
+                    "SELECT json_extract(body,'$.data.event_cursor') FROM outbox ORDER BY rowid",
+                )?
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(jobs, [1, 3, 5]);
+            let live = db.events(0, None, false, 10)?;
+            let cursors = live["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["event_cursor"].as_i64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(cursors, jobs);
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -1330,4 +1414,106 @@ async fn nested_private_images_and_history_revocations_are_unavailable() -> Resu
             Ok(())
         })
         .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chatbot_uses_signed_webhooks_and_http_without_duplicate_replies() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let (_tmp, dir) = profile();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut bot = Command::new(python)
+        .args(["-I", "-B", "tests/chatbot_smoke.py"])
+        .env("ZAPFAST_DIR", &dir)
+        .env("ZAPFAST_TOKEN", TOKEN)
+        .env("ZAPFAST_PORT", "0")
+        .env("ZAPFAST_WEBHOOK_SECRET", SECRET)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut port = String::new();
+    BufReader::new(bot.stdout.take().unwrap()).read_line(&mut port)?;
+    let webhook_port: u16 = port.trim().parse()?;
+    let hook = webhook::Webhook::new(&format!("http://127.0.0.1:{webhook_port}/events"), SECRET)?;
+    let db = Store::open(&dir, Some(hook.destination()))?;
+    let (url, link) = server(db.clone()).await;
+    let sender = Arc::new(Fake(AtomicUsize::new(0)));
+    let photos = Arc::new(Photos {
+        store: db.clone(),
+        downloads: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+    });
+    let mut ready = connected(sender.clone());
+    ready.media = Some(photos.clone());
+    link.send_replace(ready);
+    db.run(|db| {
+        let mut image = photo_message();
+        image.image_message.as_option_mut().unwrap().caption = Some("/foto".into());
+        ingest::incoming(db, &photo_event("photo", image, false))?;
+        for (id, from_me, text) in [
+            ("ping", false, "/ping"),
+            ("own", true, "/ping"),
+            ("ignore", false, "hello"),
+        ] {
+            db.record(
+                Message {
+                    from_me,
+                    text: Some(text.into()),
+                    ..fixture(id)
+                },
+                true,
+            )?;
+        }
+        let first: String =
+            db.conn
+                .query_row("SELECT body FROM outbox ORDER BY rowid LIMIT 1", [], |r| {
+                    r.get(0)
+                })?;
+        let event: Value = serde_json::from_str(&first)?;
+        assert_eq!(event["data"], db.events(0, None, false, 1)?["messages"][0]);
+        assert_eq!(
+            event["data"],
+            db.messages(Some(PHONE), "/foto", 1, 0)?["messages"][0]
+        );
+        assert_eq!(event["data"]["image"]["endpoint"], "/v1/images");
+        assert_eq!(event["data"]["image"]["method"], "GET");
+        assert!(!first.contains("private-cdn-reference"));
+        Ok(())
+    })
+    .await?;
+    let gate = link.subscribe();
+    for _ in 0..4 {
+        assert!(hook.step(&db, &gate).await?);
+    }
+    db.run(|db| {
+        assert_eq!(db.counts()?["pending"], 0);
+        Ok(())
+    })
+    .await?;
+    writeln!(
+        bot.stdin.take().unwrap(),
+        "{}",
+        url.strip_prefix("http://127.0.0.1:").unwrap()
+    )?;
+    let exit = tokio::task::spawn_blocking(move || bot.wait()).await??;
+    assert!(exit.success());
+    assert_eq!(sender.0.load(Ordering::SeqCst), 2);
+    assert_eq!(photos.downloads.load(Ordering::SeqCst), 1);
+    db.run(|db| {
+        let replies = db
+            .conn
+            .prepare("SELECT json_extract(pending,'$.text') FROM sends ORDER BY rowid")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            replies,
+            [
+                "pong".to_string(),
+                format!("Foto recebida (image/png, {} bytes).", png().len())
+            ]
+        );
+        Ok(())
+    })
+    .await
 }
