@@ -80,6 +80,8 @@ zapfast_api messages --json "$(jq -n --arg chat "$DESTINO" --arg key "$REQUEST_I
 
 Aceita JIDs individuais `@s.whatsapp.net`, `@lid`, grupos `@g.us` e números com DDI, sem pontuação, com `+` opcional. Ao enviar para um número digitado, consulta o registro no WhatsApp. O texto aceita até 16.384 bytes UTF-8. O identificador de requisição aceita 1 a 128 letras ASCII, números ou `._-`.
 
+Em `list_messages` e `wait_for_messages`, um telefone com DDI também é consultado no WhatsApp. Isso cobre números brasileiros cadastrados com uma grafia diferente do nono dígito. As consultas de leitura reutilizam a confirmação por até cinco minutos na mesma conexão e retornam 502 se a consulta falhar. Um JID explícito seleciona a identidade indicada, sem consultar o registro do número. Para acompanhar uma conversa por um período longo, prefira o JID retornado por `list_chats` ou no campo `chat` da mensagem. Em URLs, codifique o sinal `+` como `%2B`.
+
 **Guarde o mesmo request_id em todas as tentativas do mesmo envio.** A repetição com conteúdo e destinatário iguais consulta a reserva persistida sem novo disparo. Outro conteúdo para a mesma chave retorna 409. A resposta contém o ID gerado pelo protocolo, `status` e `replayed`.
 
 | Status | Significado |

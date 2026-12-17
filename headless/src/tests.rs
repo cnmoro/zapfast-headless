@@ -720,3 +720,97 @@ async fn live_arrival_wins_over_history_when_merging_chat_and_group_author() -> 
         })
         .await
 }
+
+#[tokio::test]
+async fn phone_filter_uses_registration_even_when_both_spellings_exist() -> Result<()> {
+    const TYPED: &str = "5511999990000@s.whatsapp.net";
+    const REGISTERED: &str = "551199990000@s.whatsapp.net";
+    struct Registration(Store, AtomicUsize);
+    #[whatsapp_rust::async_trait]
+    impl Sender for Registration {
+        fn next_id(&self) -> String {
+            panic!("reads must not send")
+        }
+        async fn send_text(&self, _: &Message) -> Result<()> {
+            panic!("reads must not send")
+        }
+        async fn resolve(
+            &self,
+            chat: String,
+            phone: bool,
+        ) -> Result<(String, Option<(String, String)>)> {
+            assert!(phone);
+            assert_eq!(chat, TYPED);
+            self.1.fetch_add(1, Ordering::SeqCst);
+            // New incoming message during the registration round trip.
+            self.0
+                .run(|db| {
+                    db.record(
+                        Message {
+                            chat: REGISTERED.into(),
+                            ..fixture("right")
+                        },
+                        true,
+                    )
+                })
+                .await?;
+            Ok((REGISTERED.into(), None))
+        }
+    }
+    let (_tmp, dir) = profile();
+    let db = Store::open(&dir, None)?;
+    db.run(|db| {
+        db.record(
+            Message {
+                chat: TYPED.into(),
+                ..fixture("other")
+            },
+            true,
+        )
+    })
+    .await?;
+    let lookup = Arc::new(Registration(db.clone(), AtomicUsize::new(0)));
+    let (url, link) = server(db.clone()).await;
+    let mut ready = Link::new("connected");
+    ready.sender = Some(lookup.clone());
+    link.send_replace(ready);
+    let client = config::client(4)?;
+    let get = |path: &str| {
+        client
+            .get(format!("{url}/v1/{path}"))
+            .bearer_auth(TOKEN)
+            .send()
+    };
+    let first = get("events?timeout_seconds=0&chat=5511999990000")
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(first["messages"][0]["id"], "right");
+    assert_eq!(first["cursor"], 2);
+    for path in [
+        "messages?chat=%2B5511999990000",
+        "events?chat=5511999990000&cursor=0&timeout_seconds=0",
+        "messages?chat=551199990000@s.whatsapp.net",
+    ] {
+        let page = get(path).await?.json::<Value>().await?;
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["id"], "right");
+    }
+    let exact = get("messages?chat=5511999990000@s.whatsapp.net")
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(exact["messages"][0]["id"], "other");
+    db.run(|db| db.set_lock(TYPED, true, 100)).await?;
+    for path in [
+        "messages?chat=5511999990000",
+        "events?chat=5511999990000&cursor=0&timeout_seconds=0",
+    ] {
+        assert_eq!(
+            get(path).await?.json::<Value>().await?["messages"],
+            json!([])
+        );
+    }
+    assert_eq!(lookup.1.load(Ordering::SeqCst), 1);
+    Ok(())
+}

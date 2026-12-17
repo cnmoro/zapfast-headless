@@ -47,7 +47,7 @@ pub struct Chats {
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Messages {
-    /// Chat JID from list_chats. Omit only for cross-chat search.
+    /// Chat JID from list_chats or international phone. Omit only for cross-chat search.
     pub chat: Option<String>,
     /// Text to search. Required if chat is omitted.
     pub q: Option<String>,
@@ -223,24 +223,104 @@ fn normalize(input: &str) -> Result<String, Error> {
     valid_chat(&jid).then_some(jid).ok_or(INVALID)
 }
 
+#[derive(Clone, Default)]
+struct ReadFilter {
+    target: Option<String>,
+    typed: Option<String>,
+}
+
+impl ReadFilter {
+    // The target's visibility is checked in the underlying SQL. Also guard the
+    // typed identity if registration redirected us to another phone.
+    fn hidden(&self, db: &crate::store::Database) -> anyhow::Result<bool> {
+        match &self.typed {
+            Some(typed) if Some(typed) != self.target.as_ref() => db.restricted(typed),
+            _ => Ok(false),
+        }
+    }
+}
+
+// WhatsApp can register a different phone than the digits typed (e.g. Brazil's
+// ninth digit). Never guess a variant or merge two phone identities locally.
+async fn read_chat(db: &Store, link: &Link, input: Option<&str>) -> Result<ReadFilter, Error> {
+    let Some(raw) = input else {
+        return Ok(ReadFilter::default());
+    };
+    let typed = normalize(raw)?;
+    if raw.contains('@') {
+        return Ok(ReadFilter {
+            target: Some(typed),
+            typed: None,
+        });
+    }
+    const TTL: Duration = Duration::from_secs(300);
+    if let Some((at, target)) = link.read_numbers.lock().await.get(&typed)
+        && at.elapsed() < TTL
+    {
+        return Ok(ReadFilter {
+            target: Some(target.clone()),
+            typed: Some(typed),
+        });
+    }
+    let sender = link
+        .sender
+        .as_ref()
+        .ok_or(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"))?;
+    let unavailable = || Error(StatusCode::BAD_GATEWAY, "destination_unavailable");
+    let (target, pair) =
+        tokio::time::timeout(Duration::from_secs(4), sender.resolve(typed.clone(), true))
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+    if let Some((lid, pn)) = pair {
+        db.run(move |db| {
+            let tx = db.conn.unchecked_transaction()?;
+            db.alias(&lid, &pn)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    }
+    let mut cache = link.read_numbers.lock().await;
+    if cache.len() >= 256 {
+        cache.retain(|_, (time, _)| time.elapsed() < TTL);
+    }
+    if cache.len() < 256 {
+        cache.insert(typed.clone(), (std::time::Instant::now(), target.clone()));
+    }
+    Ok(ReadFilter {
+        target: Some(target),
+        typed: Some(typed),
+    })
+}
+
 async fn messages(
-    State(app): State<App>,
+    State(mut app): State<App>,
     params: Result<Query<Messages>, QueryRejection>,
 ) -> Reply {
-    if app.link.borrow().sender.is_none() {
+    let link = app.link.borrow_and_update().clone();
+    if link.sender.is_none() {
         return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"));
     }
     let p = params.map_err(|_| INVALID)?.0;
     let (q, limit, offset) = page(p.q, p.limit, p.offset)?;
-    let chat = p.chat.as_deref().map(normalize).transpose()?;
-    if q.is_empty() && chat.is_none() {
+    let chat = read_chat(&app.db, &link, p.chat.as_deref()).await?;
+    if q.is_empty() && chat.target.is_none() {
         return Err(INVALID);
     }
-    Ok(Json(
-        app.db
-            .run(move |db| db.messages(chat.as_deref(), &q, limit, offset))
-            .await?,
-    ))
+    let result = app
+        .db
+        .run(move |db| {
+            if chat.hidden(db)? {
+                return Ok(json!({"messages":[]}));
+            }
+            db.messages(chat.target.as_deref(), &q, limit, offset)
+        })
+        .await?;
+    if app.link.has_changed().unwrap_or(true) {
+        return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"));
+    }
+    Ok(Json(result))
 }
 
 async fn events(
@@ -248,7 +328,6 @@ async fn events(
     params: Result<Query<Events>, QueryRejection>,
 ) -> Reply {
     let p = params.map_err(|_| INVALID)?.0;
-    let chat = p.chat.as_deref().map(normalize).transpose()?;
     let timeout = p.timeout_seconds.unwrap_or(20);
     let include_sent = p.include_sent.unwrap_or(false);
     let (_, limit, _) = page(None, p.limit, None)?;
@@ -256,13 +335,22 @@ async fn events(
         return Err(INVALID);
     }
     let offline = || Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
-    if app.link.borrow_and_update().sender.is_none() {
+    let link = app.link.borrow_and_update().clone();
+    if link.sender.is_none() {
         return Err(offline());
     }
     // Never hold the archive lock while waiting. Bound storage delays independently
     // so a busy import returns a retryable failure instead of losing the cursor.
     let duration = Duration::from_secs(timeout.into());
-    let wait = poll_events(&app.db, p.cursor, chat, include_sent, limit, duration);
+    let wait = poll_events(
+        &app.db,
+        &link,
+        p.cursor,
+        p.chat,
+        include_sent,
+        limit,
+        duration,
+    );
     tokio::select! {
         biased;
         _ = app.link.changed() => Err(offline()),
@@ -274,6 +362,7 @@ async fn events(
 
 async fn poll_events(
     db: &Store,
+    link: &Link,
     cursor: Option<i64>,
     chat: Option<String>,
     include_sent: bool,
@@ -288,10 +377,17 @@ async fn poll_events(
     if after > current {
         return Err(Error(StatusCode::CONFLICT, "cursor_ahead"));
     }
+    // Take the baseline before any remote lookup to include messages that arrive during it.
+    let chat = read_chat(db, link, chat.as_deref()).await?;
     loop {
         let filter = chat.clone();
         let batch = db
-            .run(move |db| db.events(after, filter.as_deref(), include_sent, limit))
+            .run(move |db| {
+                if filter.hidden(db)? {
+                    return Ok(json!({"messages":[],"cursor":db.cursor()?,"has_more":false}));
+                }
+                db.events(after, filter.target.as_deref(), include_sent, limit)
+            })
             .await?;
         if batch["messages"].as_array().is_some_and(|m| !m.is_empty())
             || tokio::time::Instant::now() >= deadline

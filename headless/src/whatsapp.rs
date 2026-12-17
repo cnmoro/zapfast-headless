@@ -111,6 +111,8 @@ pub struct Link {
     pub me: Option<String>,
     pub qr: Option<(Instant, String)>,
     pub sender: Option<Arc<dyn Sender>>,
+    // Shared only by clones of the current connection. Never use this cache for sends.
+    pub read_numbers: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (Instant, String)>>>,
 }
 
 impl Link {
@@ -120,6 +122,7 @@ impl Link {
             me: None,
             qr: None,
             sender: None,
+            read_numbers: Default::default(),
         }
     }
     pub fn current_qr(&self) -> Option<&str> {

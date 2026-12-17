@@ -221,7 +221,7 @@ impl Database {
         self.purge_removed(phone)
     }
 
-    fn restricted(&self, chat: &str) -> Result<bool> {
+    pub(crate) fn restricted(&self, chat: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM chats WHERE id=? AND (locked OR temporary OR ambiguous))",
             [chat],
