@@ -32,13 +32,17 @@ pub fn address() -> Result<SocketAddrV4> {
 }
 
 pub fn client(timeout: u64) -> Result<reqwest::Client> {
-    // Resolve the single compiled TLS provider before reqwest builds its own config.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
+    Ok(client_builder()
         .timeout(Duration::from_secs(timeout))
         .build()?)
+}
+
+pub fn client_builder() -> reqwest::ClientBuilder {
+    // Resolve the single compiled TLS provider before reqwest builds its own config.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
 }
 
 pub fn random_id() -> Result<String> {
@@ -123,7 +127,7 @@ pub fn token() -> Result<String> {
 }
 
 pub fn valid_secret(value: &str) -> bool {
-    (32..=256).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+    value.len() >= 32 && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub fn db_key(path: &Path) -> Result<String> {

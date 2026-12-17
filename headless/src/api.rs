@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -20,18 +24,21 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::{
     store::{Message, Store, now},
     whatsapp::{Link, valid_chat},
 };
 
+type Reservations = Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>;
+
 #[derive(Clone)]
 struct App {
+    reservations: Reservations,
     db: Store,
     link: watch::Receiver<Link>,
-    sends: Arc<Mutex<()>>,
+    sends: Arc<RwLock<()>>,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -39,9 +46,9 @@ struct App {
 pub struct Chats {
     /// Optional part of a chat name or JID.
     pub q: Option<String>,
-    /// 1 to 100, default 30.
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
+    /// Optional positive page size. Omit for all matches.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -51,9 +58,9 @@ pub struct Messages {
     pub chat: Option<String>,
     /// Text to search. Required if chat is omitted.
     pub q: Option<String>,
-    /// 1 to 100, default 30.
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
+    /// Optional positive page size. Omit for all matches.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -65,10 +72,10 @@ pub struct Events {
     pub chat: Option<String>,
     /// Include outgoing messages, including sends from other linked devices. Default false.
     pub include_sent: Option<bool>,
-    /// Max seconds to wait, from 0 (return immediately) to 30. Default 20.
-    pub timeout_seconds: Option<u32>,
-    /// 1 to 100, default 30.
-    pub limit: Option<u32>,
+    /// Omit to wait indefinitely until a message arrives or you cancel. Zero skips waiting for new events. A phone lookup can still require a network request.
+    pub timeout_seconds: Option<u64>,
+    /// Optional positive page size. Omit for all matches.
+    pub limit: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -76,7 +83,7 @@ pub struct Events {
 pub struct SendText {
     /// Destination JID from list_chats or international phone with country code.
     pub chat: String,
-    /// Plain text, up to 16384 UTF-8 bytes.
+    /// Plain text.
     pub text: String,
     /// Unique per intended send. Reuse this exact key if the result is uncertain.
     pub request_id: String,
@@ -98,14 +105,13 @@ impl From<anyhow::Error> for Error {
 }
 
 const INVALID: Error = Error(StatusCode::BAD_REQUEST, "invalid_request");
-const BUSY: Error = Error(StatusCode::TOO_MANY_REQUESTS, "send_busy");
 type Reply = Result<Json<Value>, Error>;
 
 pub fn router(
     db: Store,
     link: watch::Receiver<Link>,
     token: String,
-    sends: Arc<Mutex<()>>,
+    sends: Arc<RwLock<()>>,
 ) -> Router {
     Router::new()
         .route("/v1/status", get(status))
@@ -113,12 +119,17 @@ pub fn router(
         .route("/v1/chats", get(chats))
         .route("/v1/events", get(events))
         .route("/v1/messages", get(messages).post(send))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
             Arc::new(format!("Bearer {token}")),
             auth,
         ))
-        .with_state(App { db, link, sends })
+        .with_state(App {
+            db,
+            link,
+            sends,
+            reservations: Default::default(),
+        })
 }
 
 async fn auth(State(expected): State<Arc<String>>, req: Request, next: Next) -> Response {
@@ -189,15 +200,14 @@ async fn qr(
 
 fn page(
     q: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-) -> Result<(String, u32, u32), Error> {
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<(String, i64, i64), Error> {
     let q = q.unwrap_or_default().trim().to_owned();
-    let limit = limit.unwrap_or(30);
-    if !(1..=100).contains(&limit) || q.len() > 256 || q.contains('\0') {
+    if limit.is_some_and(|size| size <= 0) || offset.is_some_and(|v| v < 0) || q.contains('\0') {
         return Err(INVALID);
     }
-    Ok((q, limit, offset.unwrap_or_default()))
+    Ok((q, limit.unwrap_or(-1), offset.unwrap_or_default()))
 }
 
 async fn chats(State(app): State<App>, params: Result<Query<Chats>, QueryRejection>) -> Reply {
@@ -267,11 +277,10 @@ async fn read_chat(db: &Store, link: &Link, input: Option<&str>) -> Result<ReadF
         .as_ref()
         .ok_or(Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready"))?;
     let unavailable = || Error(StatusCode::BAD_GATEWAY, "destination_unavailable");
-    let (target, pair) =
-        tokio::time::timeout(Duration::from_secs(4), sender.resolve(typed.clone(), true))
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+    let (target, pair) = sender
+        .resolve(typed.clone(), true)
+        .await
+        .map_err(|_| unavailable())?;
     if let Some((lid, pn)) = pair {
         db.run(move |db| {
             let tx = db.conn.unchecked_transaction()?;
@@ -282,12 +291,8 @@ async fn read_chat(db: &Store, link: &Link, input: Option<&str>) -> Result<ReadF
         .await?;
     }
     let mut cache = link.read_numbers.lock().await;
-    if cache.len() >= 256 {
-        cache.retain(|_, (time, _)| time.elapsed() < TTL);
-    }
-    if cache.len() < 256 {
-        cache.insert(typed.clone(), (std::time::Instant::now(), target.clone()));
-    }
+    cache.retain(|_, (time, _)| time.elapsed() < TTL);
+    cache.insert(typed.clone(), (std::time::Instant::now(), target.clone()));
     Ok(ReadFilter {
         target: Some(target),
         typed: Some(typed),
@@ -328,10 +333,9 @@ async fn events(
     params: Result<Query<Events>, QueryRejection>,
 ) -> Reply {
     let p = params.map_err(|_| INVALID)?.0;
-    let timeout = p.timeout_seconds.unwrap_or(20);
     let include_sent = p.include_sent.unwrap_or(false);
     let (_, limit, _) = page(None, p.limit, None)?;
-    if timeout > 30 || p.cursor.is_some_and(|n| n < 0) {
+    if p.cursor.is_some_and(|n| n < 0) {
         return Err(INVALID);
     }
     let offline = || Error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
@@ -339,9 +343,10 @@ async fn events(
     if link.sender.is_none() {
         return Err(offline());
     }
-    // Never hold the archive lock while waiting. Bound storage delays independently
-    // so a busy import returns a retryable failure instead of losing the cursor.
-    let duration = Duration::from_secs(timeout.into());
+    // No implicit deadline. Recheck session state before returning any private data.
+    let deadline = p
+        .timeout_seconds
+        .and_then(|s| tokio::time::Instant::now().checked_add(Duration::from_secs(s)));
     let wait = poll_events(
         &app.db,
         &link,
@@ -349,13 +354,11 @@ async fn events(
         p.chat,
         include_sent,
         limit,
-        duration,
+        deadline,
     );
     tokio::select! {
         biased;
         _ = app.link.changed() => Err(offline()),
-        _ = tokio::time::sleep(duration + Duration::from_secs(5)) =>
-            Err(Error(StatusCode::SERVICE_UNAVAILABLE, "archive_busy")),
         result = wait => if app.link.has_changed().unwrap_or(true) { Err(offline()) } else { result },
     }
 }
@@ -366,10 +369,9 @@ async fn poll_events(
     cursor: Option<i64>,
     chat: Option<String>,
     include_sent: bool,
-    limit: u32,
-    duration: Duration,
+    limit: i64,
+    deadline: Option<tokio::time::Instant>,
 ) -> Reply {
-    let deadline = tokio::time::Instant::now() + duration;
     // Subscribe before reading the high-water mark so arrivals cannot fall in a gap.
     let mut arrivals = db.subscribe();
     let current = db.run(|db| db.cursor()).await?;
@@ -390,35 +392,51 @@ async fn poll_events(
             })
             .await?;
         if batch["messages"].as_array().is_some_and(|m| !m.is_empty())
-            || tokio::time::Instant::now() >= deadline
+            || deadline.is_some_and(|end| tokio::time::Instant::now() >= end)
         {
             return Ok(Json(batch));
         }
         after = batch["cursor"].as_i64().ok_or(INVALID)?;
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return Ok(Json(batch)),
-            _ = arrivals.changed() => (),
+        if let Some(end) = deadline {
+            if tokio::time::timeout_at(end, arrivals.changed())
+                .await
+                .is_err()
+            {
+                return Ok(Json(batch));
+            }
+        } else {
+            let _ = arrivals.changed().await;
         }
     }
 }
 
-async fn send(State(app): State<App>, input: Result<Json<SendText>, JsonRejection>) -> Reply {
+async fn send(State(mut app): State<App>, input: Result<Json<SendText>, JsonRejection>) -> Reply {
     let input = input.map_err(|_| INVALID)?.0;
     let chat = normalize(&input.chat)?;
     if input.text.trim().is_empty()
-        || input.text.len() > 16384
         || input.text.contains('\0')
-        || !(1..=128).contains(&input.request_id.len())
-        || !input
-            .request_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        || input.request_id.trim().is_empty()
+        || input.request_id.contains('\0')
     {
         return Err(INVALID);
     }
-    let guard = app.sends.try_lock_owned().map_err(|_| BUSY)?;
-    let link = app.link.borrow().clone();
+    // Shared guards let independent sends proceed together. Shutdown takes the writer.
+    let guard = app.sends.read_owned().await;
+    let link = app.link.borrow_and_update().clone();
     let key = input.request_id;
+    // Only requests sharing an idempotency key wait for one another. Separate
+    // sends can resolve concurrently without competing for a global send slot.
+    let pending = {
+        let mut keys = app.reservations.lock().await;
+        keys.retain(|_, gate| gate.strong_count() > 0);
+        let gate = keys.entry(key.clone()).or_default();
+        gate.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            *gate = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    let reservation = pending.lock_owned().await;
     let phone = !input.chat.contains('@');
     let hash = hex::encode(digest::digest(
         &digest::SHA256,
@@ -442,11 +460,10 @@ async fn send(State(app): State<App>, input: Result<Json<SendText>, JsonRejectio
             .sender
             .ok_or(Error(StatusCode::SERVICE_UNAVAILABLE, "offline"))?;
         let unavailable = || Error(StatusCode::BAD_GATEWAY, "destination_unavailable");
-        let (target, pair) =
-            tokio::time::timeout(Duration::from_secs(10), sender.resolve(chat.clone(), phone))
-                .await
-                .map_err(|_| unavailable())?
-                .map_err(|_| unavailable())?;
+        let (target, pair) = sender
+            .resolve(chat.clone(), phone)
+            .await
+            .map_err(|_| unavailable())?;
         let message = Message {
             chat: target,
             id: sender.next_id(),
@@ -461,8 +478,8 @@ async fn send(State(app): State<App>, input: Result<Json<SendText>, JsonRejectio
         let allowed = app
             .db
             .run(move |db| {
-                if current.borrow().sender.is_none() {
-                    return Ok(false);
+                if current.has_changed().unwrap_or(true) {
+                    return Ok(None);
                 }
                 let tx = db.conn.unchecked_transaction()?;
                 if let Some((lid, pn)) = pair {
@@ -470,16 +487,15 @@ async fn send(State(app): State<App>, input: Result<Json<SendText>, JsonRejectio
                 }
                 let ok = db.reserve(&key, &hash, &chat, &snapshot)?;
                 tx.commit()?;
-                Ok(ok)
+                Ok(Some(ok))
             })
-            .await?;
+            .await?
+            .ok_or(Error(StatusCode::SERVICE_UNAVAILABLE, "connection_changed"))?;
+        drop(reservation);
         if !allowed {
             return Err(Error(StatusCode::FORBIDDEN, "chat_unavailable"));
         }
-        let submitted = matches!(
-            tokio::time::timeout(Duration::from_secs(35), sender.send_text(&message)).await,
-            Ok(Ok(()))
-        );
+        let submitted = sender.send_text(&message).await.is_ok();
         let id = message.id.clone();
         let status = app
             .db

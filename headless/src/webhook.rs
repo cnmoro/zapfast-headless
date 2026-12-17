@@ -137,9 +137,11 @@ impl Webhook {
                 if ok {
                     db.conn.execute("DELETE FROM outbox WHERE id=?", [job.id])?;
                 } else {
-                    let next = [1, 5, 30, 120, 600, 3600]
-                        .get(job.attempts as usize)
-                        .map(|delay| now() + delay);
+                    let next = now()
+                        + [1, 5, 30, 120, 600]
+                            .get(job.attempts as usize)
+                            .copied()
+                            .unwrap_or(3600);
                     db.conn.execute(
                         "UPDATE outbox SET attempts=attempts+1,next_at=? WHERE id=?",
                         params![next, job.id],

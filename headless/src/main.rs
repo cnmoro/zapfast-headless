@@ -44,7 +44,7 @@ async fn serve() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let (link, rx) = watch::channel(Link::new("starting"));
     let (stop, shutdown) = watch::channel(false);
-    let sends = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let sends = std::sync::Arc::new(tokio::sync::RwLock::new(()));
     let router = api::router(store.clone(), rx, token, sends.clone());
     if let Some(hook) = webhook {
         tokio::spawn(hook.run(store.clone(), link.subscribe()));
@@ -74,7 +74,7 @@ async fn serve() -> Result<()> {
         }
         _=&mut http=>eprintln!("HTTP service stopped"),
     }
-    let _drained = tokio::time::timeout(Duration::from_secs(48), sends.lock()).await;
+    let _drained = tokio::time::timeout(Duration::from_secs(48), sends.write()).await;
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(35), device)
         .await
@@ -87,7 +87,7 @@ async fn qr() -> Result<()> {
     let client = config::client(5)?;
     let token = config::token()?;
     let url = format!("http://{}/v1/qr?format=terminal", config::address()?);
-    for _ in 0..30 {
+    loop {
         let response = client
             .get(&url)
             .bearer_auth(&token)
@@ -95,6 +95,20 @@ async fn qr() -> Result<()> {
             .await
             .context("cannot reach local API")?;
         if response.status() == reqwest::StatusCode::CONFLICT {
+            let status = client
+                .get(format!("http://{}/v1/status", config::address()?))
+                .bearer_auth(&token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            if !matches!(
+                status["state"].as_str(),
+                Some("starting" | "connecting" | "pairing" | "refresh" | "disconnected")
+            ) {
+                bail!("QR unavailable. Check /v1/status for the connection state.")
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
@@ -102,7 +116,6 @@ async fn qr() -> Result<()> {
         println!("{code}");
         return Ok(());
     }
-    bail!("QR unavailable. Check /v1/status for the connection state.")
 }
 
 #[tokio::main]

@@ -19,7 +19,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{RwLock, mpsc};
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField, wa};
 
 const PHONE: &str = "12025550123@s.whatsapp.net";
@@ -80,7 +80,7 @@ fn connected(fake: Arc<Fake>) -> Link {
 
 async fn server(store: Store) -> (String, watch::Sender<Link>) {
     let (tx, rx) = watch::channel(Link::new("syncing"));
-    let router = api::router(store, rx, TOKEN.into(), Arc::new(Mutex::new(())));
+    let router = api::router(store, rx, TOKEN.into(), Arc::new(RwLock::new(())));
     (listen(router).await, tx)
 }
 
@@ -182,7 +182,7 @@ async fn authenticated_send_replay_ack_and_search() -> Result<()> {
     let rows = get("messages?q=HI").await?.json::<Value>().await?;
     assert_eq!(rows["messages"][0]["timestamp"], 123);
     assert_eq!(get("messages?limit=0").await?.status(), 400);
-    assert_eq!(get("chats?limit=101").await?.status(), 400);
+    assert_eq!(get("chats?limit=101").await?.status(), 200);
     assert_eq!(
         get("chats?offset=1").await?.json::<Value>().await?["chats"],
         json!([])
@@ -366,7 +366,18 @@ async fn webhook_signs_exact_bytes_retries_and_pins_backlog() -> Result<()> {
     let (link, gate) = watch::channel(Link::new("syncing"));
     assert!(!hook.step(&db, &gate).await?);
     link.send_replace(connected(Arc::new(Fake(AtomicUsize::new(0)))));
+    db.run(|db| {
+        db.conn.execute("UPDATE outbox SET attempts=100", [])?;
+        Ok(())
+    })
+    .await?;
     assert!(hook.step(&db, &gate).await?);
+    db.run(|db| {
+        assert_eq!(db.counts()?["pending"], 1);
+        assert_eq!(db.counts()?["failed"], 0);
+        Ok(())
+    })
+    .await?;
     drop(db);
     let other = webhook::Webhook::new(&format!("{url}/new"), SECRET)?;
     let db = Store::open(&dir, Some(other.destination()))?;
@@ -418,7 +429,7 @@ async fn live_pairing_qr() -> Result<()> {
         store.clone(),
         rx.clone(),
         TOKEN.into(),
-        Arc::new(Mutex::new(())),
+        Arc::new(RwLock::new(())),
     ))
     .await;
     let path = dir.join("session.db");
@@ -562,7 +573,7 @@ async fn monitor_waits_without_webhook_resumes_and_stops_on_disconnect() -> Resu
     assert_eq!(status["monitoring"]["enabled"], true);
     assert_eq!(status["monitoring"]["active"], true);
     assert_eq!(status["monitoring"]["cursor"], 0);
-    for bad in ["timeout_seconds=31", "limit=0", "cursor=-1", "chat=invalid"] {
+    for bad in ["timeout_seconds=-1", "limit=0", "cursor=-1", "chat=invalid"] {
         assert_eq!(get(&format!("events?{bad}")).send().await?.status(), 400);
     }
     assert_eq!(get("events?cursor=1").send().await?.status(), 409);
@@ -812,5 +823,105 @@ async fn phone_filter_uses_registration_even_when_both_spellings_exist() -> Resu
         );
     }
     assert_eq!(lookup.1.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_sends_only_coordinate_identical_requests() -> Result<()> {
+    struct Concurrent {
+        pair: tokio::sync::Barrier,
+        resolves: AtomicUsize,
+        sends: AtomicUsize,
+        ids: AtomicUsize,
+    }
+    #[whatsapp_rust::async_trait]
+    impl Sender for Concurrent {
+        fn next_id(&self) -> String {
+            self.ids.fetch_add(1, Ordering::SeqCst).to_string()
+        }
+        async fn resolve(
+            &self,
+            chat: String,
+            _: bool,
+        ) -> Result<(String, Option<(String, String)>)> {
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            self.pair.wait().await;
+            Ok((chat, None))
+        }
+        async fn send_text(&self, _: &Message) -> Result<()> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (_tmp, dir) = profile();
+    let (url, link) = server(Store::open(&dir, None)?).await;
+    let fake = Arc::new(Concurrent {
+        pair: tokio::sync::Barrier::new(2),
+        resolves: 0.into(),
+        sends: 0.into(),
+        ids: 0.into(),
+    });
+    let mut ready = Link::new("connected");
+    ready.sender = Some(fake.clone());
+    link.send_replace(ready);
+    let client = config::client(6)?;
+    let send = |key: &str| {
+        client
+            .post(format!("{url}/v1/messages"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"chat":PHONE,"text":"texto".repeat(16000),"request_id":key}))
+            .send()
+    };
+    let key = "chave / longa".repeat(30);
+    let (a, b, c) = tokio::join!(send(&key), send(&key), send("other"));
+    let first = a?.error_for_status()?.json::<Value>().await?;
+    let duplicate = b?.error_for_status()?.json::<Value>().await?;
+    let other = c?.error_for_status()?.json::<Value>().await?;
+    assert_eq!(first["id"], duplicate["id"]);
+    assert_ne!(first["replayed"], duplicate["replayed"]);
+    assert_ne!(first["id"], other["id"]);
+    assert_eq!(fake.sends.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.resolves.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_matches_without_page_size_and_no_wait_ceiling() -> Result<()> {
+    let (_tmp, dir) = profile();
+    let db = Store::open(&dir, None)?;
+    db.run(|db| {
+        let tx = db.conn.unchecked_transaction()?;
+        for i in 0..130 {
+            db.record(
+                Message {
+                    text: Some("x".repeat(350)),
+                    ..fixture(&i.to_string())
+                },
+                true,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    let (url, link) = server(db).await;
+    link.send_replace(connected(Arc::new(Fake(AtomicUsize::new(0)))));
+    let client = config::client(5)?;
+    for path in [
+        "events?cursor=0&timeout_seconds=3600",
+        "events?cursor=0&timeout_seconds=18446744073709551615&limit=9223372036854775807",
+        "events?cursor=0",
+        &format!("messages?q={}", "x".repeat(300)),
+    ] {
+        let page = client
+            .get(format!("{url}/v1/{path}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(page["messages"].as_array().unwrap().len(), 130);
+    }
     Ok(())
 }

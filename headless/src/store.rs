@@ -402,7 +402,7 @@ impl Database {
         )
     }
 
-    pub fn chats(&self, q: &str, limit: u32, offset: u32) -> Result<Value> {
+    pub fn chats(&self, q: &str, limit: i64, offset: i64) -> Result<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT id,name,updated FROM chats WHERE NOT locked AND NOT temporary AND NOT ambiguous
             AND (instr(id,?1) OR instr(lower(coalesce(name,'')),lower(?1)))
@@ -414,7 +414,7 @@ impl Database {
         Ok(json!({"chats":rows}))
     }
 
-    pub fn messages(&self, chat: Option<&str>, q: &str, limit: u32, offset: u32) -> Result<Value> {
+    pub fn messages(&self, chat: Option<&str>, q: &str, limit: i64, offset: i64) -> Result<Value> {
         let chat = chat.map(|id| self.canonical(id)).transpose()?;
         let condition = if chat.is_some() {
             "m.chat=?1"
@@ -448,7 +448,7 @@ impl Database {
         after: i64,
         chat: Option<&str>,
         include_sent: bool,
-        limit: u32,
+        limit: i64,
     ) -> Result<Value> {
         let chat = chat.map(|id| self.canonical(id)).transpose()?;
         let mut stmt = self.conn.prepare(
@@ -457,11 +457,20 @@ impl Database {
              AND (?3 OR NOT m.from_me) AND NOT c.locked AND NOT c.temporary AND NOT c.ambiguous
              ORDER BY m.arrival LIMIT ?4",
         )?;
-        let mut rows = stmt.query(params![after, chat, include_sent, limit + 1])?;
+        let mut rows = stmt.query(params![
+            after,
+            chat,
+            include_sent,
+            if limit < 0 {
+                -1
+            } else {
+                limit.saturating_add(1)
+            }
+        ])?;
         let mut messages = vec![];
         let mut cursor = after;
         while let Some(row) = rows.next()? {
-            if messages.len() == limit as usize {
+            if limit > 0 && messages.len() as i64 == limit {
                 return Ok(json!({"messages":messages,"cursor":cursor,"has_more":true}));
             }
             cursor = row.get(0)?;

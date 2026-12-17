@@ -23,7 +23,7 @@ Em outro terminal na pasta `headless`, execute o comando de pareamento.
 ./target/release/zapfast-headless qr
 ```
 
-No WhatsApp do telefone, abra **Aparelhos conectados → Conectar um aparelho**. Escaneie o código no terminal. O comando aguarda até 30 segundos por um QR e mostra um único código. Se expirar, execute `qr` novamente. A API também oferece SVG. Mantenha o QR privado e fora dos logs.
+No WhatsApp do telefone, abra **Aparelhos conectados → Conectar um aparelho**. Escaneie o código no terminal. O comando aguarda o QR enquanto a sessão estiver em pareamento e exibe um código por execução. Se expirar, execute `qr` novamente. A API também oferece SVG. Mantenha o QR privado e fora dos logs.
 
 Após reiniciar, execute somente `serve`. O daemon trata SIGINT e SIGTERM. Para refazer o vínculo da mesma conta após um logout pelo celular, pare o daemon, rode `zapfast-headless relink` e inicie `serve` novamente. O comando move a base de sessão e seus arquivos auxiliares para uma pasta de backup. Ele preserva o histórico e o vínculo do diretório com a identidade da conta. Para revogar um dispositivo, use o próprio telefone.
 
@@ -33,7 +33,7 @@ Após reiniciar, execute somente `serve`. O daemon trata SIGINT e SIGTERM. Para 
 |---|---|
 | `ZAPFAST_DIR` | Diretório privado, por padrão `$HOME/.zapfast-headless`. Use um diretório e uma porta por conta. |
 | `ZAPFAST_PORT` | Porta HTTP em `127.0.0.1`, padrão `8787`. |
-| `ZAPFAST_TOKEN` | Substitui o token automático para o daemon, QR e MCP. Use 32 a 256 caracteres ASCII visíveis aleatórios. |
+| `ZAPFAST_TOKEN` | Substitui o token automático para o daemon, QR e MCP. Use pelo menos 32 caracteres ASCII visíveis aleatórios. |
 | `ZAPFAST_WEBHOOK_URL` | Um receptor HTTPS ou HTTP em `127.0.0.1` ou `[::1]`. |
 | `ZAPFAST_WEBHOOK_SECRET` | Segredo de assinatura, com a mesma regra de tamanho do token e valor independente. |
 
@@ -67,7 +67,7 @@ zapfast_api messages --get --data-urlencode 'q=reunião' --data-urlencode 'limit
 | `GET /v1/events` | Aguarda mensagens novas. Aceita `chat`, `cursor`, `timeout_seconds`, `include_sent` e `limit`. |
 | `POST /v1/messages` | Envia texto. Exige JSON com `chat`, `text` e `request_id`. |
 
-Leituras de conteúdo e novos envios só funcionam em `connected`, após confirmar a identidade e sincronizar os bloqueios. `syncing` indica que essa verificação está pendente. O histórico pode continuar chegando depois. As listas vêm das mensagens mais recentes para as mais antigas, com `limit` de 1 a 100 (padrão 30) e `offset` a partir de 0. Timestamps em segundos Unix. A pesquisa usa correspondência literal e ignora diferenças de caixa em ASCII.
+Leituras de conteúdo e novos envios só funcionam em `connected`, após confirmar a identidade e sincronizar os bloqueios. `syncing` indica que essa verificação está pendente. O histórico pode continuar chegando depois. As listas vêm das mensagens mais recentes para as mais antigas. Sem `limit`, a resposta inclui todos os resultados. Para arquivos grandes, use `limit` positivo e `offset` a partir de 0 para controlar o uso de memória. Timestamps em segundos Unix. A pesquisa usa correspondência literal e ignora diferenças de caixa em ASCII.
 
 Para enviar, defina `DESTINO` com o JID de uma conversa autorizada. Verifique o destinatário antes de executar.
 
@@ -78,7 +78,7 @@ zapfast_api messages --json "$(jq -n --arg chat "$DESTINO" --arg key "$REQUEST_I
   '{chat:$chat, text:"Teste de integração", request_id:$key}')"
 ```
 
-Aceita JIDs individuais `@s.whatsapp.net`, `@lid`, grupos `@g.us` e números com DDI, sem pontuação, com `+` opcional. Ao enviar para um número digitado, consulta o registro no WhatsApp. O texto aceita até 16.384 bytes UTF-8. O identificador de requisição aceita 1 a 128 letras ASCII, números ou `._-`.
+Aceita JIDs individuais `@s.whatsapp.net`, `@lid`, grupos `@g.us` e números com DDI, sem pontuação, com `+` opcional. Ao enviar para um número digitado, consulta o registro no WhatsApp. O texto e o identificador de requisição precisam ter conteúdo e não podem conter o caractere NUL. O tamanho aceito pelo WhatsApp e pelos clientes HTTP ou MCP depende deles.
 
 Em `list_messages` e `wait_for_messages`, um telefone com DDI também é consultado no WhatsApp. Isso cobre números brasileiros cadastrados com uma grafia diferente do nono dígito. As consultas de leitura reutilizam a confirmação por até cinco minutos na mesma conexão e retornam 502 se a consulta falhar. Um JID explícito seleciona a identidade indicada, sem consultar o registro do número. Para acompanhar uma conversa por um período longo, prefira o JID retornado por `list_chats` ou no campo `chat` da mensagem. Em URLs, codifique o sinal `+` como `%2B`.
 
@@ -91,22 +91,22 @@ Em `list_messages` e `wait_for_messages`, um telefone com DDI também é consult
 | `rejected` | O servidor recusou a mensagem. |
 | `unknown` | Resultado incerto, inclusive após falha ou interrupção. Pode ter sido enviado. |
 
-Para obter o último estado, repita o POST idêntico. Um ACK perdido pode deixar o resultado pendente. Evite gerar outra chave automaticamente. Um envio por vez. O serviço retorna 429 enquanto outro envio estiver em curso, 400 para parâmetros inválidos, 401 para falha de autenticação, 403 para conversa indisponível, 502 para falha ao resolver o destino e 503 enquanto a sessão não estiver pronta.
+Para obter o último estado, repita o POST idêntico. Um ACK perdido pode deixar o resultado pendente. Evite gerar outra chave automaticamente. Envios com chaves diferentes podem ocorrer em paralelo. O serviço retorna 400 para parâmetros inválidos, 401 para falha de autenticação, 403 para conversa indisponível, 502 para falha ao resolver o destino e 503 enquanto a sessão não estiver pronta.
 
 ## Monitoramento em tempo real
 
 O monitoramento local fica habilitado por padrão. `monitoring.active` indica que a sessão está pronta. O daemon guarda mensagens novas mesmo sem um agente aberto. `webhook.enabled` indica apenas se existe um destino HTTP configurado para receber os eventos.
 
-Na API, leia `monitoring.cursor` em `/v1/status` ao começar. No MCP, use `get_status` e depois `wait_for_messages`. Cada chamada aguarda até 20 segundos por padrão e retorna assim que há mensagens. Sem cursor, a espera começa no momento da consulta. Para ler desde o início do registro de eventos ao vivo, use `cursor=0`. Mensagens importadas do histórico ficam fora desse fluxo.
+Na API, leia `monitoring.cursor` em `/v1/status` ao começar. No MCP, use `get_status` e depois `wait_for_messages`. **Omita `timeout_seconds` para esperar até chegar uma mensagem, sem prazo no ZapFast.** O cancelamento do cliente ou a queda da sessão interrompe a espera. Sem cursor, a espera começa no momento da consulta. Para ler desde o início do registro de eventos ao vivo, use `cursor=0`. Mensagens importadas do histórico ficam fora desse fluxo.
 
 ```bash
 cursor="$(zapfast_api status | jq -r .monitoring.cursor)"
-zapfast_api "events?cursor=$cursor&timeout_seconds=20&limit=30"
+zapfast_api "events?cursor=$cursor"
 ```
 
 Guarde o `cursor` da resposta depois de processar `messages`, em ordem de chegada. Passe esse valor na chamada seguinte, inclusive após uma resposta vazia. Quando `has_more` for verdadeiro, a próxima página já está disponível. Se houver erro de conexão ou 503, retome com o último cursor processado. Um 409 `cursor_ahead` indica um cursor incompatível com a base atual. Confira a conta e o perfil antes de definir uma nova posição.
 
-Cada consumidor deve manter um cursor por conta e filtro. O padrão inclui apenas recebidas. Use `include_sent=true` para incluir envios. O campo `chat` restringe a uma conversa, `limit` aceita 1 a 100 (padrão 30) e `timeout_seconds` aceita 0 a 30 (zero para consultar sem espera). Uma identidade do WhatsApp ainda sem associação com o número de telefone pode ficar de fora do filtro por número. Nesse caso, use o JID atual da conversa e confira `list_messages` quando a associação mudar. Mensagens excluídas ou ocultas saem também do monitoramento.
+Cada consumidor deve manter um cursor por conta e filtro. O padrão inclui apenas recebidas. Use `include_sent=true` para incluir envios. O campo `chat` restringe a uma conversa. Os parâmetros `limit` e `timeout_seconds` são opcionais. Um prazo positivo define os segundos de espera. Zero consulta os eventos já disponíveis sem aguardar novos. A consulta ao registro de um telefone ainda pode levar algum tempo. Uma identidade do WhatsApp ainda sem associação com o número de telefone pode ficar de fora do filtro por número. Nesse caso, use o JID atual da conversa e confira `list_messages` quando a associação mudar. Mensagens excluídas ou ocultas saem também do monitoramento.
 
 ## MCP por stdio
 
@@ -131,7 +131,10 @@ Exemplo para `~/.codex/config.toml` com leitura e envio.
 [mcp_servers.zapfast]
 command = "/caminho/absoluto/zapfast/headless/target/release/zapfast-headless"
 args = ["mcp"]
+tool_timeout_sec = 4294967295
 ```
+
+O [cliente MCP do Codex](https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/connection_manager.rs) aplica seu próprio prazo por chamada. O valor acima equivale a cerca de 136 anos e afeta apenas este servidor. O ZapFast não exige essa configuração para clientes sem prazo próprio.
 
 Use o mesmo diretório e porta do daemon. Se o cliente executar com outro usuário, forneça apenas o token e a porta via ambiente. Não compartilhe as chaves dos bancos. O modo de leitura restringe as ferramentas oferecidas pelo servidor MCP. Um agente que também tenha acesso ao shell e aos segredos do usuário pode usar a API diretamente.
 
@@ -145,7 +148,7 @@ O servidor também anuncia o canal experimental do [Claude Code](https://code.cl
 claude --mcp-config /caminho/zapfast-mcp.json --dangerously-load-development-channels server:zapfast
 ```
 
-Os avisos sinalizam atividade na conta. O agente deve consultar apenas a conversa solicitada, com o próprio cursor salvo e `timeout_seconds=0`. Use o valor de `start_cursor` do aviso apenas se ainda não houver cursor. Em clientes sem avisos, peça ao agente para repetir `wait_for_messages` enquanto a tarefa estiver ativa. O cliente controla se uma notificação pode iniciar um turno. O daemon não gera respostas automáticas.
+Os avisos sinalizam atividade na conta. O agente deve consultar apenas a conversa solicitada, com o próprio cursor salvo e `timeout_seconds=0`. Use o valor de `start_cursor` do aviso apenas se ainda não houver cursor. Em clientes sem avisos, o agente pode manter `wait_for_messages` aberto sem prazo e iniciar a próxima espera depois de tratar a mensagem recebida. O cliente controla se uma notificação pode iniciar um turno. O daemon não gera respostas automáticas.
 
 ## Webhooks
 
@@ -197,7 +200,7 @@ def verify(headers, raw_body):
     return event
 ```
 
-Elimine duplicatas pelo `id` do evento em armazenamento persistente e responda 2xx após gravar. O timeout é de 8 segundos. Falhas geram novas tentativas após 1, 5, 30, 120, 600 e 3.600 segundos. Cada tentativa usa um timestamp de assinatura novo. A entrega pode repetir ou mudar de ordem. Após a última falha o item fica em `failed`. Ao alterar a URL, a fila do endereço anterior fica inativa até restaurá-lo. Os contadores ficam em `/v1/status`. Remova as duas variáveis para desativar novas entregas. Os itens antigos permanecem no banco.
+Elimine duplicatas pelo `id` do evento em armazenamento persistente e responda 2xx após gravar. Uma tentativa HTTP sem resposta é interrompida após 8 segundos para liberar a fila. Após falhas, o entregador tenta novamente após 1, 5, 30, 120 e 600 segundos e depois a cada hora, sem limite de tentativas. Cada tentativa usa um timestamp de assinatura novo. A entrega pode repetir ou mudar de ordem. Itens já marcados como `failed` por versões antigas permanecem inativos. Ao alterar a URL, a fila do endereço anterior fica inativa até restaurá-lo. Os contadores ficam em `/v1/status`. Remova as duas variáveis para desativar novas entregas. Os itens antigos permanecem no banco.
 
 ## Escopo e limites
 
