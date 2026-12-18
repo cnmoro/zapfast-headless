@@ -2,7 +2,7 @@ name: Sync ZapFast upstream
 
 on:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '23 7 */3 * *'
   workflow_dispatch:
     inputs:
       dry_run:

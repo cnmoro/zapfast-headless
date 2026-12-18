@@ -270,7 +270,7 @@ Elimine duplicatas pelo `id` do evento em armazenamento persistente e responda 2
 
 ## Atualizar o fork
 
-O [fluxo Sync ZapFast upstream](https://github.com/cnmoro/zapfast-headless/actions/workflows/sync-upstream.yml) confere a `main` de [crmne/zapfast](https://github.com/crmne/zapfast) a cada hora, no minuto 23. Ele roda no GitHub e usa o token temporário do repositório. A conta do WhatsApp, um agente de IA e a máquina que executa o serviço podem ficar desligados.
+O [fluxo Sync ZapFast upstream](https://github.com/cnmoro/zapfast-headless/actions/workflows/sync-upstream.yml) confere a `main` de [crmne/zapfast](https://github.com/crmne/zapfast) a cada três dias, às 07h23 UTC (04h23 de Brasília). A contagem recomeça no dia 1º de cada mês, totalizando 10 ou 11 verificações mensais. Ele roda no GitHub e usa o token temporário do repositório. A conta do WhatsApp, um agente de IA e a máquina que executa o serviço podem ficar desligados.
 
 Para verificar agora, abra **Actions → Sync ZapFast upstream → Run workflow** na `main`. Mantenha **Validar sem publicar** marcado para simular. Desmarque para permitir a publicação após os testes. O [agendamento do GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) pode atrasar e, em repositórios públicos, fica desativado após 60 dias sem atividade. Nesse caso, reative o fluxo em Actions.
 
