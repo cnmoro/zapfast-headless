@@ -270,11 +270,38 @@ Elimine duplicatas pelo `id` do evento em armazenamento persistente e responda 2
 
 ## Atualizar o fork
 
-A pasta `headless/` tem manifesto e lockfile próprios. A CI da extensão também observa os arquivos compartilhados no original. Para uma cópia local com commits ainda não publicados, rode na raiz do repositório com a árvore limpa.
+O [fluxo Sync ZapFast upstream](https://github.com/cnmoro/zapfast-headless/actions/workflows/sync-upstream.yml) confere a `main` de [crmne/zapfast](https://github.com/crmne/zapfast) a cada hora, no minuto 23. Ele roda no GitHub e usa o token temporário do repositório. A conta do WhatsApp, um agente de IA e a máquina que executa o serviço podem ficar desligados.
+
+Para verificar agora, abra **Actions → Sync ZapFast upstream → Run workflow** na `main`. Mantenha **Validar sem publicar** marcado para simular. Desmarque para permitir a publicação após os testes. O [agendamento do GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) pode atrasar e, em repositórios públicos, fica desativado após 60 dias sem atividade. Nesse caso, reative o fluxo em Actions.
+
+### Como a integração funciona
+
+- [upstream.rev](upstream.rev) guarda o último commit oficial importado. Quando a revisão é a mesma, a execução termina sem gerar outro commit. Use esse arquivo para conferir a versão. O contador de commits atrás no GitHub pode continuar crescendo porque o fork integra as diferenças em um commit linear por atualização.
+- [sync_upstream.py](sync_upstream.py) aplica a diferença desde essa revisão com uma mesclagem de três vias. Preserva as mudanças do fork e reserva `headless/` para a extensão. Mudanças em `.github/workflows/` do oficial ficam fora da importação e aparecem como aviso no resumo da execução. Revise-as separadamente antes de mudar rotinas do fork.
+- Se mudar a revisão de `whatsapp-rust`, o fluxo confere a origem, atualiza o manifesto da extensão e resolve seu `Cargo.lock`. O job de leitura executa a política de dependências, formatação, Clippy, testes do headless, integração do bot e documentação.
+- O job com permissão de escrita reconstrói a alteração em outra cópia, confere o identificador da árvore testada e publica por fast-forward na `main` do fork. O processo não reescreve o histórico. Se o oficial ou o fork avançar durante os testes, a execução seguinte parte da versão atual.
+- Um conflito, mudança na origem do protocolo ou falha de teste interrompe a publicação. Consulte os logs da execução em Actions. A próxima verificação tenta novamente a partir da última importação concluída.
+
+### Atualizar uma instalação
+
+A sincronização publica o código no GitHub. A instalação em uso continua no mesmo binário até o operador atualizar o serviço. Em um checkout limpo que acompanha `origin/main`, execute na raiz do repositório.
 
 ```bash
-git fetch upstream main
-git rebase upstream/main
+git pull --ff-only origin main
+cd headless
+python3 protocol.py
+cargo build --release --locked
+```
+
+Reinicie o daemon no mesmo perfil e reconecte os clientes MCP ao novo executável. Preserve a pasta da conta.
+
+### Resolver conflitos e validar localmente
+
+Use um clone descartável da `main` do fork com Python 3.11+ e a ferramenta Rust indicada em `rust-toolchain.toml`. Rode `python3 headless/sync_upstream.py` na raiz. O comando altera o índice e os arquivos locais e deixa a publicação a cargo do operador. Em conflito, confira `git status`, resolva os arquivos e registre a revisão exata consultada com `git rev-parse FETCH_HEAD > headless/upstream.rev`. Confirme que o resultado contém todas as mudanças dessa revisão antes de avançar o marcador. Confira o protocolo e rode as validações antes de publicar.
+
+```bash
+python3 -I headless/tests/test_sync.py
+python3 .github/scripts/check-dependency-sources.py
 python3 headless/protocol.py --sync
 cd headless
 cargo check
@@ -284,7 +311,5 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
 ```
-
-Em histórico já publicado, integre a atualização do upstream segundo o fluxo do fork, sem forçar um push. O script requer Python 3.11+, altera somente a revisão do protocolo e interrompe se a origem mudar. Revise o diff de `Cargo.toml` e `Cargo.lock` e as alterações do Worker original antes de publicar.
 
 Para testar o pareamento de verdade sem vincular uma conta, use `cargo test --locked --bin zapfast-headless tests::live_pairing_qr -- --ignored --exact`. O teste usa um perfil temporário e verifica se o QR pode ser codificado sem imprimi-lo.

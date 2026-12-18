@@ -1,0 +1,103 @@
+name: Sync ZapFast upstream
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validar sem publicar
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zapfast-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'cnmoro/zapfast-headless' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      lock_name: protocol-lock-${{ github.run_attempt }}
+      changed: ${{ steps.prepare.outputs.changed }}
+      target: ${{ steps.prepare.outputs.target }}
+      tree: ${{ steps.prepare.outputs.tree }}
+      pin_changed: ${{ steps.prepare.outputs.pin_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test sync behavior
+        run: python3 -I headless/tests/test_sync.py
+      - name: Prepare official changes
+        id: prepare
+        run: python3 -B headless/sync_upstream.py
+      - name: Check dependency sources and repository policy
+        if: steps.prepare.outputs.changed == 'true'
+        run: |
+          python3 .github/scripts/check-dependency-sources.py
+          python3 .github/scripts/check-review-evidence.py
+          python3 .github/scripts/test-policy-checks.py
+      - name: Validate API, MCP, chatbot and protocol
+        if: steps.prepare.outputs.changed == 'true'
+        working-directory: headless
+        env:
+          EXPECTED_TREE: ${{ steps.prepare.outputs.tree }}
+        run: |
+          python3 protocol.py
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-targets --all-features
+          RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
+          git diff --quiet
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+      - name: Save the tested dependency lock
+        if: steps.prepare.outputs.pin_changed == 'true' && !inputs.dry_run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protocol-lock-${{ github.run_attempt }}
+          path: headless/Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.changed == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: ${{ needs.validate.outputs.target }}
+      EXPECTED_TREE: ${{ needs.validate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Retrieve only the tested lockfile
+        if: needs.validate.outputs.pin_changed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.validate.outputs.lock_name }}
+          path: ${{ runner.temp }}/protocol-lock
+      # Recompute from the official source in a fresh checkout. No builds,
+      # tests or scripts from the imported revision run in this job.
+      - name: Reconstruct and match the tested tree
+        run: |
+          python3 -B headless/sync_upstream.py --expect "$TARGET" --replay-dir "$RUNNER_TEMP/protocol-lock"
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Sync ZapFast from crmne/zapfast at ${TARGET:0:12}" -m "Upstream: https://github.com/crmne/zapfast/commit/$TARGET"
+          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+      - name: Fast-forward the fork only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api repos/cnmoro/zapfast-headless/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
+          echo "Atualização publicada em [main](https://github.com/cnmoro/zapfast-headless/commit/$(git rev-parse HEAD))." >> "$GITHUB_STEP_SUMMARY"
