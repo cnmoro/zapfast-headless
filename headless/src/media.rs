@@ -125,9 +125,10 @@ impl ImageSource for Client {
             participant.as_ref(),
             message.from_me,
         )?;
+        let media_key = whatsapp_rust::download::MediaKey::from_bytes(reference.key);
         let request = whatsapp_rust::MediaReuploadRequest {
             target,
-            media_key: &reference.key,
+            media_key: &media_key,
         };
         let whatsapp_rust::MediaRetryResult::Success { direct_path, .. } =
             self.media_reupload().request(&request).await?

@@ -26,7 +26,7 @@ serde_json = "1"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util", "signal"] }
 tokio-websockets = { version = "0.13.3", default-features = false, features = ["client"] }
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8d17998a49e08ffbc3d7ff24ba0df88819928572", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "aws-lc-rs"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "5c78c7d9125a96c454a8060cf998a66edfaf90db", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "aws-lc-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

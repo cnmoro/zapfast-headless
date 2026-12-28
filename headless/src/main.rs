@@ -7,6 +7,11 @@ mod link_watch;
 mod mcp;
 mod media;
 mod store;
+// The shared WebSocket transport now asks the host for its TLS connector.
+// Keep the SDK's built-in trust roots for the headless daemon.
+mod tls {
+    pub(crate) use whatsapp_rust::transport::default_tls_connector as connector;
+}
 #[path = "../../src/transport.rs"]
 mod transport;
 /// The desktop [proxy adapter](https://github.com/crmne/zapfast/blob/main/src/proxy.rs)

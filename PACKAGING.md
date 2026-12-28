@@ -12,7 +12,7 @@ configuration from the matching tag to rebuild an older FastsApp release.
 Existing release files keep their original names.
 
 ```sh
-gem install native-packages --version 0.17.0
+gem install native-packages --version 0.18.0
 native-packages validate
 native-packages doctor --target linux-amd64 --target linux-arm64
 native-packages build --release v1.2.3 --target linux-amd64 --target linux-arm64
@@ -20,7 +20,7 @@ native-packages build --release v1.2.3 --target linux-amd64 --target linux-arm64
 
 Replace `v1.2.3` with an existing stable application release. Local use also
 requires nFPM 2.47.0, `bsdtar`, `readelf` and, for the AppImage,
-`mksquashfs` (squashfs-tools); AUR generation needs `makepkg`
+`mksquashfs` (squashfs-tools) and `zsyncmake` (zsync); AUR generation needs `makepkg`
 or Docker. CI installs its tooling. To package local release archives, put
 every configured input and recipe asset under `dist/`, then run
 `native-packages build --version 1.2.3 --target linux-amd64 --target linux-arm64`. Outputs go to
@@ -73,6 +73,13 @@ under a lock so apps can release at the same time, and keeps the newest 5
 versions of each package. The AppImage is attached to the release only, and
 the AUR recipes are separate and unchanged.
 
+Each AppImage carries update information
+(`gh-releases-zsync|crmne|zapfast|latest|zapfast-*-x86_64.AppImage.zsync`, and
+the same for `aarch64`), and its `.zsync` file is attached beside it, so
+AppImageUpdate and similar tools find the newest stable release and download
+only what changed. A prerelease's AppImage points at the newest stable release
+too.
+
 The shared workflow publishes them right after attaching the packages to the
 release, only while the repository variable `PUBLISH_HOSTED` is `true`: a
 stable release to the stable and the beta channel, a prerelease to the beta
@@ -83,6 +90,7 @@ Takt uses; the Takt session that set up the repositories sets them from
 
 - `NATIVE_PACKAGES_GPG_KEY`: the repositories' OpenPGP secret key,
   ASCII-armoured (`NATIVE_PACKAGES_GPG_PASSPHRASE` too if it has a passphrase).
+  It also signs each RPM file as it is built.
 - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`: an R2 API token with Object
   Read & Write on the `pkgs` bucket alone.
 
@@ -175,6 +183,14 @@ from the same configuration with `--defer-recipes`, leaving Linux inputs and AUR
 recipe generation to the Linux packaging job after release assets exist.
 
 ## Windows installer
+
+Windows releases statically link the Visual C++ runtime for x64 and ARM64,
+so neither the ZIP nor the per-user MSI needs a separate Redistributable.
+The release build uses `-C target-feature=+crt-static` with an explicit
+`--target` to keep the flag off host proc macros. Before packaging, the
+runtime check rejects normal or delay-loaded Visual C++ runtime DLL imports.
+Validate startup on clean Windows too; the import check does not exercise
+the interface or dynamically loaded libraries.
 
 Windows releases ship the portable zip and a per-user Windows Installer
 package, `zapfast-vX.Y.Z-<target>.msi`, built by native-packages from
